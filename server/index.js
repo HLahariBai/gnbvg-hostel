@@ -737,10 +737,12 @@ app.post('/api/auth/register', (req, res) => {
 
     if (!user) {
       const newId = `usr-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
+      const rawYr = String(year || '1').trim();
+      const effectiveYear = isLateralEntryRoll(roll) && (rawYr === '1' || rawYr.toLowerCase().startsWith('1')) ? '2' : rawYr;
       db.prepare(`
         INSERT INTO users (id, name, roll_number, email, password_hash, role, year, block, room_number, is_activated, face_enrolled)
         VALUES (?, ?, ?, ?, ?, 'student', ?, ?, ?, 1, 0)
-      `).run(newId, name.trim(), roll, normalizedEmail, passwordHash, String(year || '1'), block || 'Anapurna-A', room_number || 'A-101');
+      `).run(newId, name.trim(), roll, normalizedEmail, passwordHash, effectiveYear, block || 'Anapurna-A', room_number || 'A-101');
       user = db.prepare('SELECT * FROM users WHERE id = ?').get(newId);
     }
 
@@ -1361,15 +1363,7 @@ function handleWardenReport(req, res) {
     const queryYear = req.query.year || 'ALL';
     const queryBlock = req.query.block || 'ALL';
 
-    const formatYr = (rawYear) => {
-      const y = String(rawYear || '').trim();
-      if (y === '1' || y.startsWith('1')) return '1st Year';
-      if (y === '2' || y.startsWith('2')) return '2nd Year';
-      if (y === '3' || y.startsWith('3')) return '3rd Year';
-      if (y === '4' || y.startsWith('4')) return '4th Year';
-      if (y.toLowerCase().includes('alumni')) return 'Alumni Year';
-      return y || '1st Year';
-    };
+    const formatYr = (rawYear, rollNumber) => formatServerYearLabel(rawYear, rollNumber);
 
     let userSql = "SELECT id, roll_number, name, email, role, year, block, room_number, face_enrolled, face_enrolled_at, face_enroll_attempts, streak, dinner_rsvp, student_phone, father_phone, CASE WHEN face_photo IS NOT NULL AND length(face_photo) > 0 THEN 1 ELSE 0 END AS has_photo, CASE WHEN face_descriptor IS NOT NULL AND length(face_descriptor) > 0 THEN 1 ELSE 0 END AS has_descriptor FROM users WHERE role = 'student'";
     const userParams = [];
@@ -1426,7 +1420,7 @@ function handleWardenReport(req, res) {
     for (const s of allStudents) {
       const att = attMap.get(s.id) || attMap.get(s.roll_number);
       const leave = leaveMap.get(s.id) || leaveMap.get(s.roll_number);
-      const studentYear = formatYr(s.year);
+      const studentYear = formatYr(s.year, s.roll_number);
       const hasPhoto = Number(s.has_photo) === 1;
       const hasDescriptor = Number(s.has_descriptor) === 1;
       const isEnrolled = Number(s.face_enrolled) === 1 || hasPhoto || hasDescriptor;
@@ -1551,7 +1545,7 @@ function handleWardenReport(req, res) {
         id: o.id,
         studentId: o.roll_number || o.student_id,
         studentName: o.student_name,
-        year: formatYr(o.year),
+        year: formatYr(o.year, o.roll_number || o.student_id),
         block: o.block,
         type: o.type,
         fromDate: o.from_date,
@@ -1578,7 +1572,7 @@ function handleWardenReport(req, res) {
           roll_number: s.roll_number,
           name: s.name,
           email: s.email,
-          year: formatYr(s.year),
+          year: formatYr(s.year, s.roll_number),
           block: s.block || 'Anapurna-A',
           room: s.room_number || 'A-101',
           faceEnrolled: isEnrolled,
@@ -1697,27 +1691,41 @@ function buildExcelCsv(headers, rows) {
   return '\uFEFF' + [headerLine, ...dataLines].join('\r\n');
 }
 
-function formatServerYearLabel(rawYear) {
-  const y = String(rawYear || '').trim();
-  if (!y) return '1st Year';
-  if (y === '1' || y.startsWith('1')) return '1st Year';
-  if (y === '2' || y.startsWith('2')) return '2nd Year';
-  if (y === '3' || y.startsWith('3')) return '3rd Year';
-  if (y === '4' || y.startsWith('4')) return '4th Year';
-  if (y.toLowerCase().includes('alumni')) return 'Alumni Year';
-  return y;
+function isLateralEntryRoll(roll) {
+  const rn = String(roll || '').trim().toUpperCase();
+  if (!rn) return false;
+  if (/45\d{2}$/.test(rn)) return true;
+  if (/^\d{2}9X[0-9A-Z]{3}5\d{2}$/.test(rn)) return true;
+  if (/^\d{2}9X5A/.test(rn)) return true;
+  return false;
 }
 
-function matchesServerYearFilter(rawYear, yearFilter) {
+function formatServerYearLabel(rawYear, rollNumber) {
+  const y = String(rawYear || '').trim();
+  let label = '1st Year';
+  if (!y) label = '1st Year';
+  else if (y === '1' || y.startsWith('1')) label = '1st Year';
+  else if (y === '2' || y.startsWith('2')) label = '2nd Year';
+  else if (y === '3' || y.startsWith('3')) label = '3rd Year';
+  else if (y === '4' || y.startsWith('4')) label = '4th Year';
+  else if (y.toLowerCase().includes('alumni')) label = 'Alumni Year';
+  else label = y;
+
+  if (label === '1st Year' && isLateralEntryRoll(rollNumber)) {
+    return '2nd Year';
+  }
+  return label;
+}
+
+function matchesServerYearFilter(rawYear, yearFilter, rollNumber) {
   if (!yearFilter || yearFilter === 'ALL') return true;
-  const formatted = formatServerYearLabel(rawYear).toLowerCase();
-  const rawNorm = String(rawYear || '').trim().toLowerCase();
+  const formatted = formatServerYearLabel(rawYear, rollNumber).toLowerCase();
   const filterNorm = yearFilter.trim().toLowerCase();
-  if (rawNorm === filterNorm || formatted === filterNorm) return true;
-  if (filterNorm.includes('1') && (formatted.includes('1') || rawNorm === '1')) return true;
-  if (filterNorm.includes('2') && (formatted.includes('2') || rawNorm === '2')) return true;
-  if (filterNorm.includes('3') && (formatted.includes('3') || rawNorm === '3')) return true;
-  if (filterNorm.includes('4') && (formatted.includes('4') || rawNorm === '4')) return true;
+  if (formatted === filterNorm) return true;
+  if (filterNorm.includes('1') && formatted.includes('1')) return true;
+  if (filterNorm.includes('2') && formatted.includes('2')) return true;
+  if (filterNorm.includes('3') && formatted.includes('3')) return true;
+  if (filterNorm.includes('4') && formatted.includes('4')) return true;
   if (filterNorm.includes('alumni') && formatted.includes('alumni')) return true;
   return false;
 }
@@ -1757,7 +1765,7 @@ app.get('/api/warden/attendance/weekly-csv', (req, res) => {
           String(r.block || '').toLowerCase().includes(searchFilter);
         if (!matchQ) return false;
       } else {
-        if (!matchesServerYearFilter(r.year, yearFilter)) return false;
+        if (!matchesServerYearFilter(r.year, yearFilter, r.roll_number)) return false;
         if (blockFilter !== 'ALL' && String(r.block || '') !== blockFilter) return false;
       }
       const stLower = String(r.status || '').toLowerCase();
@@ -1774,6 +1782,7 @@ app.get('/api/warden/attendance/weekly-csv', (req, res) => {
       'Roll Number',
       'Name',
       'Year',
+      'Admission Type',
       'Hostel Block',
       'Room',
       'Status',
@@ -1788,7 +1797,8 @@ app.get('/api/warden/attendance/weekly-csv', (req, res) => {
       r.timestamp || '--',
       r.roll_number || '--',
       r.name || '--',
-      formatServerYearLabel(r.year),
+      formatServerYearLabel(r.year, r.roll_number),
+      isLateralEntryRoll(r.roll_number) ? 'Lateral Entry' : 'Regular',
       r.block || '--',
       r.room_number || '--',
       r.status || '--',
@@ -1845,7 +1855,7 @@ app.get('/api/warden/attendance/matrix-csv', (req, res) => {
           String(s.block || '').toLowerCase().includes(searchFilter)
         );
       }
-      if (!matchesServerYearFilter(s.year, yearFilter)) return false;
+      if (!matchesServerYearFilter(s.year, yearFilter, s.roll_number)) return false;
       if (blockFilter !== 'ALL' && String(s.block || '') !== blockFilter) return false;
       return true;
     });
@@ -1884,6 +1894,7 @@ app.get('/api/warden/attendance/matrix-csv', (req, res) => {
       'Roll Number',
       'Student Name',
       'Year',
+      'Admission Type',
       'Hostel Block',
       'Room Number',
       'Student Phone',
@@ -1927,7 +1938,8 @@ app.get('/api/warden/attendance/matrix-csv', (req, res) => {
         serial++,
         s.roll_number || '--',
         s.name || '--',
-        formatServerYearLabel(s.year),
+        formatServerYearLabel(s.year, s.roll_number),
+        isLateralEntryRoll(s.roll_number) ? 'Lateral Entry' : 'Regular',
         s.block || '--',
         s.room_number || '--',
         s.student_phone || '--',
@@ -2324,7 +2336,7 @@ app.get('/api/warden/export-csv', (req, res) => {
           String(s.block || '').toLowerCase().includes(searchFilter)
         );
       }
-      if (!matchesServerYearFilter(s.year, yearFilter)) return false;
+      if (!matchesServerYearFilter(s.year, yearFilter, s.roll_number)) return false;
       if (blockFilter !== 'ALL' && String(s.block || '') !== blockFilter) return false;
       return true;
     });
@@ -2334,6 +2346,7 @@ app.get('/api/warden/export-csv', (req, res) => {
       'Roll Number',
       'Name',
       'Year',
+      'Admission Type',
       'Block',
       'Room Number',
       'Student Phone',
@@ -2358,7 +2371,8 @@ app.get('/api/warden/export-csv', (req, res) => {
         serial++,
         s.roll_number || '--',
         s.name || '--',
-        formatServerYearLabel(s.year),
+        formatServerYearLabel(s.year, s.roll_number),
+        isLateralEntryRoll(s.roll_number) ? 'Lateral Entry' : 'Regular',
         s.block || '--',
         s.room_number || '--',
         s.student_phone || '--',

@@ -163,6 +163,15 @@ export const isStudentFaceEnrolled = (s?: StudentUser | null): boolean => {
   );
 };
 
+export const isLateralEntryRoll = (roll?: string | null): boolean => {
+  const rn = String(roll || '').trim().toUpperCase();
+  if (!rn) return false;
+  if (/45\d{2}$/.test(rn)) return true;
+  if (/^\d{2}9X[0-9A-Z]{3}5\d{2}$/.test(rn)) return true;
+  if (/^\d{2}9X5A/.test(rn)) return true;
+  return false;
+};
+
 const DEFAULT_BLOCKS: BlockInfo[] = [
   {
     id: 'Anapurna-A',
@@ -2269,6 +2278,7 @@ export const ZostelHostelPortal: React.FC = () => {
         'Roll Number',
         'Student Name',
         'Year',
+        'Admission Type',
         'Hostel Block',
         'Room Number',
         'Student Phone',
@@ -2282,11 +2292,13 @@ export const ZostelHostelPortal: React.FC = () => {
       ];
       rows = presentList.map(({ student: s, record: rec }, idx) => {
         const enrolled = isStudentFaceEnrolled(s);
+        const rollVal = s.roll_number || s.id;
         return [
           idx + 1,
-          s.roll_number || s.id,
+          rollVal,
           s.name,
           s.year,
+          isLateralEntryRoll(rollVal) ? 'Lateral Entry' : 'Regular',
           s.block,
           s.room || '--',
           s.student_phone || '--',
@@ -2305,6 +2317,7 @@ export const ZostelHostelPortal: React.FC = () => {
         'Roll Number',
         'Student Name',
         'Year',
+        'Admission Type',
         'Hostel Block',
         'Room Number',
         'Student Phone',
@@ -2317,11 +2330,13 @@ export const ZostelHostelPortal: React.FC = () => {
       ];
       rows = absentList.map((s, idx) => {
         const enrolled = isStudentFaceEnrolled(s);
+        const rollVal = s.roll_number || s.id;
         return [
           idx + 1,
-          s.roll_number || s.id,
+          rollVal,
           s.name,
           s.year,
+          isLateralEntryRoll(rollVal) ? 'Lateral Entry' : 'Regular',
           s.block,
           s.room || '--',
           s.student_phone || '--',
@@ -2402,6 +2417,7 @@ export const ZostelHostelPortal: React.FC = () => {
         'Roll Number',
         'Student Name',
         'Year',
+        'Admission Type',
         'Hostel Block',
         'Room Number',
         'Student Phone',
@@ -2430,11 +2446,13 @@ export const ZostelHostelPortal: React.FC = () => {
         const status = rec ? 'Present' : leave ? 'On Approved Leave' : isAlert ? 'Out-of-Range Alert' : 'Absent';
         const time = rec ? rec.timestamp : '--';
         const enrolled = isStudentFaceEnrolled(s);
+        const rollVal = s.roll_number || s.id;
         return [
           idx + 1,
-          s.roll_number || s.id,
+          rollVal,
           s.name,
           s.year,
+          isLateralEntryRoll(rollVal) ? 'Lateral Entry' : 'Regular',
           s.block,
           s.room || '--',
           s.student_phone || '--',
@@ -4717,9 +4735,19 @@ export const ZostelHostelPortal: React.FC = () => {
                                   </td>
                                   <td className="py-3.5 px-4 font-mono text-xs font-bold text-slate-700">{student.roll_number || student.id}</td>
                                   <td className="py-3.5 px-4">
-                                    <span className="px-2.5 py-1 rounded-full text-xs font-bold bg-indigo-50 text-indigo-700">
-                                      {student.year}
-                                    </span>
+                                    <div className="flex items-center gap-1.5 flex-wrap">
+                                      <span className="px-2.5 py-1 rounded-full text-xs font-bold bg-indigo-50 text-indigo-700">
+                                        {student.year}
+                                      </span>
+                                      {isLateralEntryRoll(student.roll_number || student.id) && (
+                                        <span
+                                          className="px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-fuchsia-100 text-fuchsia-700 border border-fuchsia-200"
+                                          title="Lateral Entry (Diploma → Direct 2nd Year)"
+                                        >
+                                          LE
+                                        </span>
+                                      )}
+                                    </div>
                                   </td>
                                   <td className="py-3.5 px-4 text-xs font-semibold text-slate-700">
                                     {student.block} • <span className="text-slate-500">{student.room}</span>
@@ -4905,9 +4933,19 @@ export const ZostelHostelPortal: React.FC = () => {
                                 </td>
                                 <td className="py-3.5 px-4 font-mono text-xs font-bold text-slate-700">{student.id}</td>
                                 <td className="py-3.5 px-4">
-                                  <span className="px-2.5 py-1 rounded-full text-xs font-bold bg-indigo-50 text-indigo-700">
-                                    {student.year}
-                                  </span>
+                                  <div className="flex items-center gap-1.5 flex-wrap">
+                                    <span className="px-2.5 py-1 rounded-full text-xs font-bold bg-indigo-50 text-indigo-700">
+                                      {student.year}
+                                    </span>
+                                    {isLateralEntryRoll(student.roll_number || student.id) && (
+                                      <span
+                                        className="px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-fuchsia-100 text-fuchsia-700 border border-fuchsia-200"
+                                        title="Lateral Entry (Diploma → Direct 2nd Year)"
+                                      >
+                                        LE
+                                      </span>
+                                    )}
+                                  </div>
                                 </td>
                                 <td className="py-3.5 px-4 text-xs font-semibold text-slate-700">
                                   {student.block} • <span className="text-slate-500">{student.room}</span>
@@ -5117,9 +5155,19 @@ export const ZostelHostelPortal: React.FC = () => {
                                 </td>
                                 <td className="py-3.5 px-4 font-mono text-xs font-bold text-slate-700">{student.id}</td>
                                 <td className="py-3.5 px-4">
-                                  <span className="px-2.5 py-1 rounded-full text-xs font-bold bg-indigo-50 text-indigo-700">
-                                    {student.year}
-                                  </span>
+                                  <div className="flex items-center gap-1.5 flex-wrap">
+                                    <span className="px-2.5 py-1 rounded-full text-xs font-bold bg-indigo-50 text-indigo-700">
+                                      {student.year}
+                                    </span>
+                                    {isLateralEntryRoll(student.roll_number || student.id) && (
+                                      <span
+                                        className="px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-fuchsia-100 text-fuchsia-700 border border-fuchsia-200"
+                                        title="Lateral Entry (Diploma → Direct 2nd Year)"
+                                      >
+                                        LE
+                                      </span>
+                                    )}
+                                  </div>
                                 </td>
                                 <td className="py-3.5 px-4 text-xs font-semibold text-slate-700">
                                   {student.block} • <span className="text-slate-500">{student.room}</span>

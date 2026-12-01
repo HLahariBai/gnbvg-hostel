@@ -123,15 +123,31 @@ function formatISTDateTime(now: Date = new Date()): string {
   return `${formatted} IST`;
 }
 
-function formatYearLabel(rawYear: unknown): string {
+function isLateralEntryRoll(roll: unknown): boolean {
+  const rn = String(roll || '').trim().toUpperCase();
+  if (!rn) return false;
+  if (/45\d{2}$/.test(rn)) return true;
+  if (/^\d{2}9X[0-9A-Z]{3}5\d{2}$/.test(rn)) return true;
+  if (/^\d{2}9X5A/.test(rn)) return true;
+  return false;
+}
+
+function formatYearLabel(rawYear: unknown, rollNumber?: unknown): string {
   const y = String(rawYear || '').trim();
-  if (!y) return '1st Year';
-  if (y === '1' || y.startsWith('1')) return '1st Year';
-  if (y === '2' || y.startsWith('2')) return '2nd Year';
-  if (y === '3' || y.startsWith('3')) return '3rd Year';
-  if (y === '4' || y.startsWith('4')) return '4th Year';
-  if (y.toLowerCase().includes('alumni')) return 'Alumni Year';
-  return y;
+  let label = '1st Year';
+  if (!y) label = '1st Year';
+  else if (y === '1' || y.startsWith('1')) label = '1st Year';
+  else if (y === '2' || y.startsWith('2')) label = '2nd Year';
+  else if (y === '3' || y.startsWith('3')) label = '3rd Year';
+  else if (y === '4' || y.startsWith('4')) label = '4th Year';
+  else if (y.toLowerCase().includes('alumni')) label = 'Alumni Year';
+  else label = y;
+
+  // Safeguard: Diploma Lateral Entry students enter directly into 2nd Year
+  if (label === '1st Year' && isLateralEntryRoll(rollNumber)) {
+    return '2nd Year';
+  }
+  return label;
 }
 
 function csvTextCell(raw: unknown): string {
@@ -150,16 +166,15 @@ function buildExcelCsv(headers: string[], rows: unknown[][]): string {
   return '\uFEFF' + [headerLine, ...dataLines].join('\r\n');
 }
 
-function matchesYearFilter(rawYear: unknown, yearFilter: string): boolean {
+function matchesYearFilter(rawYear: unknown, yearFilter: string, rollNumber?: unknown): boolean {
   if (!yearFilter || yearFilter === 'ALL') return true;
-  const formatted = formatYearLabel(rawYear).toLowerCase();
-  const rawNorm = String(rawYear || '').trim().toLowerCase();
+  const formatted = formatYearLabel(rawYear, rollNumber).toLowerCase();
   const filterNorm = yearFilter.trim().toLowerCase();
-  if (rawNorm === filterNorm || formatted === filterNorm) return true;
-  if (filterNorm.includes('1') && (formatted.includes('1') || rawNorm === '1')) return true;
-  if (filterNorm.includes('2') && (formatted.includes('2') || rawNorm === '2')) return true;
-  if (filterNorm.includes('3') && (formatted.includes('3') || rawNorm === '3')) return true;
-  if (filterNorm.includes('4') && (formatted.includes('4') || rawNorm === '4')) return true;
+  if (formatted === filterNorm) return true;
+  if (filterNorm.includes('1') && formatted.includes('1')) return true;
+  if (filterNorm.includes('2') && formatted.includes('2')) return true;
+  if (filterNorm.includes('3') && formatted.includes('3')) return true;
+  if (filterNorm.includes('4') && formatted.includes('4')) return true;
   if (filterNorm.includes('alumni') && formatted.includes('alumni')) return true;
   return false;
 }
@@ -399,7 +414,8 @@ export const onRequest: PagesFunction<Env> = async (context) => {
       const name = String(body.name || '').trim();
       const roll = String(body.roll_number || '').trim().toUpperCase();
       const email = String(body.email || '').trim().toLowerCase();
-      const year = String(body.year || '1');
+      const rawYear = String(body.year || '1').trim();
+      const year = isLateralEntryRoll(roll) && (rawYear === '1' || rawYear.toLowerCase().startsWith('1')) ? '2' : rawYear;
       const block = String(body.block || 'Anapurna-A');
       const room = String(body.room_number || 'A-101').trim().toUpperCase();
       if (!name || !email || !body.password) {
@@ -483,7 +499,7 @@ export const onRequest: PagesFunction<Env> = async (context) => {
           roll_number: student.roll_number,
           name: student.name,
           email: student.email,
-          year: student.year,
+          year: formatYearLabel(student.year, student.roll_number),
           block: student.block,
           room: student.room_number,
           room_number: student.room_number,
@@ -731,7 +747,7 @@ export const onRequest: PagesFunction<Env> = async (context) => {
           roll_number: roll,
           name: s.name,
           email: s.email,
-          year: formatYearLabel(s.year),
+          year: formatYearLabel(s.year, roll),
           block: s.block || 'Anapurna-A',
           room: s.room_number || 'A-101',
           room_number: s.room_number || 'A-101',
@@ -756,7 +772,7 @@ export const onRequest: PagesFunction<Env> = async (context) => {
         studentId: a.roll_number,
         roll_number: a.roll_number,
         name: a.name,
-        year: formatYearLabel(a.year),
+        year: formatYearLabel(a.year, a.roll_number),
         block: a.block,
         room: a.room_number,
         timestamp: a.timestamp,
@@ -769,7 +785,7 @@ export const onRequest: PagesFunction<Env> = async (context) => {
         studentId: l.roll_number,
         roll_number: l.roll_number,
         name: l.student_name,
-        year: formatYearLabel(l.year),
+        year: formatYearLabel(l.year, l.roll_number),
         block: l.block,
         leaveType: l.type,
         fromDate: l.from_date,
@@ -919,7 +935,7 @@ export const onRequest: PagesFunction<Env> = async (context) => {
             String(r.block || '').toLowerCase().includes(searchFilter);
           if (!matchQ) return false;
         } else {
-          if (!matchesYearFilter(r.year, yearFilter)) return false;
+          if (!matchesYearFilter(r.year, yearFilter, r.roll_number)) return false;
           if (blockFilter !== 'ALL' && String(r.block || '') !== blockFilter) return false;
         }
         const stLower = String(r.status || '').toLowerCase();
@@ -936,6 +952,7 @@ export const onRequest: PagesFunction<Env> = async (context) => {
         'Roll Number',
         'Name',
         'Year',
+        'Admission Type',
         'Hostel Block',
         'Room',
         'Status',
@@ -950,7 +967,8 @@ export const onRequest: PagesFunction<Env> = async (context) => {
         r.timestamp || '--',
         r.roll_number || '--',
         r.name || '--',
-        formatYearLabel(r.year),
+        formatYearLabel(r.year, r.roll_number),
+        isLateralEntryRoll(r.roll_number) ? 'Lateral Entry' : 'Regular',
         r.block || '--',
         r.room_number || '--',
         r.status || '--',
@@ -1016,7 +1034,7 @@ export const onRequest: PagesFunction<Env> = async (context) => {
             String(s.block || '').toLowerCase().includes(searchFilter)
           );
         }
-        if (!matchesYearFilter(s.year, yearFilter)) return false;
+        if (!matchesYearFilter(s.year, yearFilter, s.roll_number)) return false;
         if (blockFilter !== 'ALL' && String(s.block || '') !== blockFilter) return false;
         return true;
       });
@@ -1031,6 +1049,7 @@ export const onRequest: PagesFunction<Env> = async (context) => {
         'Roll Number',
         'Student Name',
         'Year',
+        'Admission Type',
         'Hostel Block',
         'Room Number',
         'Student Phone',
@@ -1082,7 +1101,8 @@ export const onRequest: PagesFunction<Env> = async (context) => {
           serial++,
           s.roll_number || '--',
           s.name || '--',
-          formatYearLabel(s.year),
+          formatYearLabel(s.year, s.roll_number),
+          isLateralEntryRoll(s.roll_number) ? 'Lateral Entry' : 'Regular',
           s.block || '--',
           s.room_number || '--',
           s.student_phone || '--',

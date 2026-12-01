@@ -158,7 +158,8 @@ export function initApiInterceptor() {
         const name = String(body.name || '').trim();
         const roll = String(body.roll_number || '').trim().toUpperCase();
         const email = String(body.email || '').trim().toLowerCase();
-        const year = String(body.year || '1');
+        const rawYear = String(body.year || '1').trim();
+        const year = isLateralEntryRoll(roll) && (rawYear === '1' || rawYear.toLowerCase().startsWith('1')) ? '2' : rawYear;
         const block = String(body.block || 'Anapurna-A');
         const room = String(body.room_number || 'A-101').trim().toUpperCase();
         if (!name || !email || !body.password) {
@@ -209,7 +210,7 @@ export function initApiInterceptor() {
             roll_number: user.roll_number,
             email: user.email,
             role: 'student',
-            year: user.year,
+            year: formatBridgeYearLabel(user.year, user.roll_number),
             block: user.block,
             room_number: user.room_number,
             face_enrolled: Number(user.face_enrolled) === 1,
@@ -236,7 +237,7 @@ export function initApiInterceptor() {
             roll_number: student.roll_number,
             name: student.name,
             email: student.email,
-            year: student.year,
+            year: formatBridgeYearLabel(student.year, student.roll_number),
             block: student.block,
             room: student.room_number,
             room_number: student.room_number,
@@ -411,7 +412,7 @@ export function initApiInterceptor() {
             roll_number: s.roll_number || s.id,
             name: s.name,
             email: s.email,
-            year: formatBridgeYearLabel(s.year),
+            year: formatBridgeYearLabel(s.year, s.roll_number),
             block: s.block || 'Anapurna-A',
             room: s.room_number || 'A-101',
             room_number: s.room_number || 'A-101',
@@ -443,7 +444,7 @@ export function initApiInterceptor() {
           studentId: a.roll_number,
           roll_number: a.roll_number,
           name: a.name,
-          year: formatBridgeYearLabel(a.year),
+          year: formatBridgeYearLabel(a.year, a.roll_number),
           block: a.block,
           room: a.room_number,
           timestamp: a.timestamp,
@@ -456,7 +457,7 @@ export function initApiInterceptor() {
           studentId: l.roll_number,
           roll_number: l.roll_number,
           name: l.student_name,
-          year: formatBridgeYearLabel(l.year),
+          year: formatBridgeYearLabel(l.year, l.roll_number),
           block: l.block,
           leaveType: l.type,
           fromDate: l.from_date,
@@ -594,15 +595,30 @@ function formatBridgeISTDateTime(now: Date = new Date()): string {
   return `${formatted} IST`;
 }
 
-function formatBridgeYearLabel(rawYear: unknown): string {
+function isLateralEntryRoll(roll: unknown): boolean {
+  const rn = String(roll || '').trim().toUpperCase();
+  if (!rn) return false;
+  if (/45\d{2}$/.test(rn)) return true;
+  if (/^\d{2}9X[0-9A-Z]{3}5\d{2}$/.test(rn)) return true;
+  if (/^\d{2}9X5A/.test(rn)) return true;
+  return false;
+}
+
+function formatBridgeYearLabel(rawYear: unknown, rollNumber?: unknown): string {
   const y = String(rawYear || '').trim();
-  if (!y) return '1st Year';
-  if (y === '1' || y.startsWith('1')) return '1st Year';
-  if (y === '2' || y.startsWith('2')) return '2nd Year';
-  if (y === '3' || y.startsWith('3')) return '3rd Year';
-  if (y === '4' || y.startsWith('4')) return '4th Year';
-  if (y.toLowerCase().includes('alumni')) return 'Alumni Year';
-  return y;
+  let label = '1st Year';
+  if (!y) label = '1st Year';
+  else if (y === '1' || y.startsWith('1')) label = '1st Year';
+  else if (y === '2' || y.startsWith('2')) label = '2nd Year';
+  else if (y === '3' || y.startsWith('3')) label = '3rd Year';
+  else if (y === '4' || y.startsWith('4')) label = '4th Year';
+  else if (y.toLowerCase().includes('alumni')) label = 'Alumni Year';
+  else label = y;
+
+  if (label === '1st Year' && isLateralEntryRoll(rollNumber)) {
+    return '2nd Year';
+  }
+  return label;
 }
 
 function computeBridgeWindowStatus(settings: Record<string, string>) {

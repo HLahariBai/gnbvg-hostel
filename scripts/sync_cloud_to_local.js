@@ -99,6 +99,16 @@ export async function pullCloudDataToLocalPc() {
     const db = new DatabaseSync(dbPath);
     try { db.exec('ALTER TABLE users ADD COLUMN face_enrolled_at TEXT;'); } catch {}
 
+    const updateProfileYear = db.prepare(`
+      UPDATE users
+      SET year = COALESCE(?, year), block = COALESCE(?, block), room_number = COALESCE(?, room_number)
+      WHERE roll_number = ? OR id = ?
+    `);
+    for (const u of allUsers) {
+      const roll = u.roll_number || u.id;
+      updateProfileYear.run(u.year || null, u.block || null, u.room_number || null, roll, roll);
+    }
+
     const updateFace = db.prepare(`
       UPDATE users
       SET face_descriptor = ?, face_photo = ?, face_enrolled = 1, face_enrolled_at = COALESCE(?, face_enrolled_at), streak = ?
