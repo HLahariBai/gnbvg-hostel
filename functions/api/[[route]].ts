@@ -853,6 +853,41 @@ export const onRequest: PagesFunction<Env> = async (context) => {
       return jsonResponse({ success: true, message: `Biometrics reset for ${roll}. Student can now re-enroll.` });
     }
 
+    // 9b. POST /api/warden/students/delete (Vacate Hostel / Remove Student Permanently)
+    if (pathname === '/api/warden/students/delete' && method === 'POST') {
+      const roll = String(body.roll_number || body.student_id || '').trim().toUpperCase();
+      const sId = String(body.student_id || body.roll_number || '').trim();
+      if (!roll && !sId) {
+        return jsonResponse({ success: false, error: 'roll_number or student_id is required.' }, 400);
+      }
+
+      const found = await tursoQuery(
+        env,
+        "SELECT id, roll_number, name FROM users WHERE role = 'student' AND (UPPER(roll_number) = ? OR id = ?) LIMIT 1",
+        [roll, sId]
+      );
+      if (found.length === 0) {
+        return jsonResponse({ success: false, error: 'Student not found in hostel roster.' }, 404);
+      }
+
+      const student = found[0];
+      const stRoll = String(student.roll_number || roll).trim().toUpperCase();
+      const stId = String(student.id || sId).trim();
+
+      await tursoBatch(env, [
+        { sql: "DELETE FROM users WHERE id = ? AND role = 'student'", args: [stId] },
+        { sql: 'DELETE FROM attendance WHERE student_id = ? OR UPPER(roll_number) = ?', args: [stId, stRoll] },
+        { sql: 'DELETE FROM outpasses WHERE student_id = ? OR UPPER(roll_number) = ?', args: [stId, stRoll] },
+        { sql: 'DELETE FROM maintenance_tickets WHERE student_id = ? OR UPPER(roll_number) = ?', args: [stId, stRoll] },
+      ]);
+
+      return jsonResponse({
+        success: true,
+        deletedRoll: stRoll,
+        message: `Removed ${student.name} (${stRoll}) from hostel roster (Vacated Hostel).`,
+      });
+    }
+
     // 10. POST /api/outpass/apply
     if (pathname === '/api/outpass/apply' && method === 'POST') {
       const id = `op-${Date.now()}`;

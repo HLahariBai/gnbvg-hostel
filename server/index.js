@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 import { sendOtpEmail } from './mailer.js';
-import { tursoExecuteAsync, pullFromTurso, TURSO_URL } from './turso.js';
+import { tursoPipeline, tursoExecuteAsync, pullFromTurso, TURSO_URL } from './turso.js';
 import { createBiometricsBackup } from './backup.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -1060,6 +1060,61 @@ function handleResetFace(req, res) {
 
 app.post('/api/warden/students/reset-face', handleResetFace);
 app.post('/api/students/reset-face', handleResetFace);
+
+// POST /api/warden/students/delete (Vacate Hostel / Remove Student Permanently)
+async function handleDeleteStudent(req, res) {
+  try {
+    const targetRoll = String(req.body.roll_number || req.body.student_id || '').trim().toUpperCase();
+    const targetId = String(req.body.student_id || req.body.roll_number || '').trim();
+    if (!targetRoll && !targetId) {
+      return res.status(400).json({ success: false, error: 'roll_number or student_id is required.' });
+    }
+
+    const student = db.prepare(
+      "SELECT id, roll_number, name FROM users WHERE role = 'student' AND (UPPER(roll_number) = ? OR id = ?) LIMIT 1"
+    ).get(targetRoll, targetId);
+
+    if (!student) {
+      return res.status(404).json({ success: false, error: 'Student not found in database.' });
+    }
+
+    const stRoll = String(student.roll_number || targetRoll).trim().toUpperCase();
+    const stId = String(student.id || targetId).trim();
+
+    db.exec('BEGIN TRANSACTION;');
+    try {
+      db.prepare("DELETE FROM users WHERE id = ? AND role = 'student'").run(stId);
+      db.prepare('DELETE FROM attendance WHERE student_id = ? OR UPPER(roll_number) = ?').run(stId, stRoll);
+      db.prepare('DELETE FROM outpasses WHERE student_id = ? OR UPPER(roll_number) = ?').run(stId, stRoll);
+      db.prepare('DELETE FROM maintenance_tickets WHERE student_id = ? OR UPPER(roll_number) = ?').run(stId, stRoll);
+      db.exec('COMMIT;');
+    } catch (txErr) {
+      db.exec('ROLLBACK;');
+      throw txErr;
+    }
+
+    // Mirror permanent deletion to Turso Cloud
+    tursoPipeline([
+      { sql: "DELETE FROM users WHERE id = ? AND role = 'student'", args: [stId] },
+      { sql: 'DELETE FROM attendance WHERE student_id = ? OR UPPER(roll_number) = ?', args: [stId, stRoll] },
+      { sql: 'DELETE FROM outpasses WHERE student_id = ? OR UPPER(roll_number) = ?', args: [stId, stRoll] },
+      { sql: 'DELETE FROM maintenance_tickets WHERE student_id = ? OR UPPER(roll_number) = ?', args: [stId, stRoll] },
+    ]).catch((e) => console.error('[TURSO DELETE MIRROR WARNING]', e.message));
+
+    console.log(`[HOSTEL VACATE / DELETE] Permanently removed student: ${stRoll} (${student.name}).`);
+
+    return res.json({
+      success: true,
+      deletedRoll: stRoll,
+      message: `Removed ${student.name} (${stRoll}) from hostel roster (Vacated Hostel).`,
+    });
+  } catch (err) {
+    console.error('[DELETE STUDENT ERROR]', err);
+    return res.status(500).json({ success: false, error: err.message });
+  }
+}
+
+app.post('/api/warden/students/delete', handleDeleteStudent);
 
 // POST /api/attendance/mark & /api/student/mark-attendance
 function handleMarkAttendance(req, res) {

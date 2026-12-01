@@ -104,9 +104,26 @@ export async function pullCloudDataToLocalPc() {
       SET year = COALESCE(?, year), block = COALESCE(?, block), room_number = COALESCE(?, room_number)
       WHERE roll_number = ? OR id = ?
     `);
+    const cloudStudentKeys = new Set();
     for (const u of allUsers) {
       const roll = u.roll_number || u.id;
+      if (u.role === 'student') {
+        if (u.id) cloudStudentKeys.add(String(u.id).trim());
+        if (u.roll_number) cloudStudentKeys.add(String(u.roll_number).trim().toUpperCase());
+      }
       updateProfileYear.run(u.year || null, u.block || null, u.room_number || null, roll, roll);
+    }
+
+    if (cloudStudentKeys.size > 0) {
+      const localStudents = db.prepare("SELECT id, roll_number FROM users WHERE role = 'student'").all();
+      const delLocalStudent = db.prepare("DELETE FROM users WHERE id = ? AND role = 'student'");
+      for (const ls of localStudents) {
+        const idMatch = ls.id && cloudStudentKeys.has(String(ls.id).trim());
+        const rollMatch = ls.roll_number && cloudStudentKeys.has(String(ls.roll_number).trim().toUpperCase());
+        if (!idMatch && !rollMatch) {
+          delLocalStudent.run(ls.id);
+        }
+      }
     }
 
     const updateFace = db.prepare(`

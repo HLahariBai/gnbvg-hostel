@@ -610,6 +610,72 @@ export const ZostelHostelPortal: React.FC = () => {
     }
   };
 
+  const [deleteStudentTarget, setDeleteStudentTarget] = useState<StudentUser | null>(null);
+  const [deleteVacateConfirmed, setDeleteVacateConfirmed] = useState(false);
+  const [isDeletingStudent, setIsDeletingStudent] = useState(false);
+
+  const openDeleteStudentModal = (student: StudentUser) => {
+    setDeleteStudentTarget(student);
+    setDeleteVacateConfirmed(false);
+  };
+
+  const handleConfirmDeleteStudent = async () => {
+    if (!deleteStudentTarget || !deleteVacateConfirmed) return;
+    const target = deleteStudentTarget;
+    const targetRoll = String(target.roll_number || target.id || '').trim().toUpperCase();
+    const targetId = String(target.id || target.roll_number || '').trim();
+
+    setIsDeletingStudent(true);
+    try {
+      const res = await fetch('/api/warden/students/delete', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ roll_number: targetRoll, student_id: targetId }),
+      });
+      const data = await res.json();
+      if (res.ok && data.success) {
+        const matchesRemoved = (val?: unknown) => {
+          const s = String(val || '').trim().toUpperCase();
+          return Boolean(s) && (s === targetRoll || s === targetId.toUpperCase());
+        };
+        setStudents((prev) => prev.filter((s) => !matchesRemoved(s.roll_number || s.id) && !matchesRemoved(s.id)));
+        setAttendanceRecords((prev) => prev.filter((r) => !matchesRemoved(r.studentId)));
+        setOutpassRequests((prev) =>
+          prev.filter((o: any) => !matchesRemoved(o.studentId || o.roll_number || o.student_id))
+        );
+        setMaintenanceTickets((prev) =>
+          prev.filter((t: any) => !matchesRemoved(t.studentId || t.roll_number || t.student_id))
+        );
+        setOutOfRangeAlerts((prev) =>
+          prev.filter((a: any) => !matchesRemoved(a.roll_number || a.studentId))
+        );
+        setStudentPhotoCache((prev) => {
+          if (!prev[targetRoll]) return prev;
+          const next = { ...prev };
+          delete next[targetRoll];
+          return next;
+        });
+        if (selectedStudentForIdCard && matchesRemoved(selectedStudentForIdCard.roll_number || selectedStudentForIdCard.id)) {
+          setSelectedStudentForIdCard(null);
+          setShowSmartIdModal(false);
+        }
+        if (currentStudent && matchesRemoved(currentStudent.roll_number || currentStudent.id)) {
+          setCurrentStudent(null);
+        }
+        setDeleteStudentTarget(null);
+        setDeleteVacateConfirmed(false);
+        showToast('Student Removed ✓', data.message || `Removed ${target.name} (${targetRoll}) from hostel roster.`);
+        await fetchWardenDashboard(false);
+      } else {
+        showToast('Delete Failed', data.error || 'Could not remove student from hostel roster.', 'error');
+      }
+    } catch {
+      showToast('Network Error', 'Could not reach server to remove student.', 'error');
+    } finally {
+      setIsDeletingStudent(false);
+    }
+  };
+
   useEffect(() => {
     fetchWardenDashboard(false);
     if (activePortal === 'warden' && isWardenAuthenticated) {
@@ -4665,7 +4731,7 @@ export const ZostelHostelPortal: React.FC = () => {
                             <th className="py-3.5 px-4">Block & Room</th>
                             <th className="py-3.5 px-4">Attendance Status</th>
                             <th className="py-3.5 px-4">FRS Biometrics</th>
-                            <th className="py-3.5 px-4 text-right">Smart ID</th>
+                            <th className="py-3.5 px-4 text-right">Actions</th>
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-slate-100 text-sm">
@@ -4805,18 +4871,29 @@ export const ZostelHostelPortal: React.FC = () => {
                                     )}
                                   </td>
                                   <td className="py-3.5 px-4 text-right">
-                                    <button
-                                      type="button"
-                                      onClick={() => {
-                                        setSelectedStudentForIdCard(student);
-                                        setShowSmartIdModal(true);
-                                      }}
-                                      className="px-3 py-1 rounded-lg bg-slate-100 hover:bg-tealhostel hover:text-white text-slate-700 text-xs font-bold transition inline-flex items-center gap-1.5"
-                                      title="View Student Smart ID Card"
-                                    >
-                                      <IdCard className="w-3.5 h-3.5" />
-                                      <span>Smart ID</span>
-                                    </button>
+                                    <div className="inline-flex items-center justify-end gap-1.5">
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setSelectedStudentForIdCard(student);
+                                          setShowSmartIdModal(true);
+                                        }}
+                                        className="px-3 py-1 rounded-lg bg-slate-100 hover:bg-tealhostel hover:text-white text-slate-700 text-xs font-bold transition inline-flex items-center gap-1.5"
+                                        title="View Student Smart ID Card"
+                                      >
+                                        <IdCard className="w-3.5 h-3.5" />
+                                        <span>Smart ID</span>
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => openDeleteStudentModal(student)}
+                                        className="px-2.5 py-1 rounded-lg bg-rose-50 hover:bg-rose-600 text-rose-700 hover:text-white border border-rose-200 text-xs font-bold transition inline-flex items-center gap-1 shadow-xs"
+                                        title="Student vacated hostel? Remove student permanently"
+                                      >
+                                        <Trash2 className="w-3.5 h-3.5" />
+                                        <span>Delete</span>
+                                      </button>
+                                    </div>
                                   </td>
                                 </tr>
                               );
@@ -5208,12 +5285,24 @@ export const ZostelHostelPortal: React.FC = () => {
                                   </span>
                                 </td>
                                 <td className="py-3.5 px-4 text-right">
-                                  <button
-                                    onClick={() => copyParentAlert(student.name, student.id, student.block)}
-                                    className="px-3.5 py-1.5 rounded-full text-xs font-extrabold bg-rose-100 hover:bg-rose-600 text-rose-700 hover:text-white transition shadow-sm"
-                                  >
-                                    📲 Alert Parent
-                                  </button>
+                                  <div className="inline-flex items-center justify-end gap-1.5">
+                                    <button
+                                      type="button"
+                                      onClick={() => copyParentAlert(student.name, student.id, student.block)}
+                                      className="px-3.5 py-1.5 rounded-full text-xs font-extrabold bg-rose-100 hover:bg-rose-600 text-rose-700 hover:text-white transition shadow-sm"
+                                    >
+                                      📲 Alert Parent
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => openDeleteStudentModal(student)}
+                                      className="px-2.5 py-1.5 rounded-full text-xs font-extrabold bg-rose-50 hover:bg-rose-600 text-rose-700 hover:text-white border border-rose-200 transition inline-flex items-center gap-1 shadow-xs"
+                                      title="Student vacated hostel? Remove student permanently"
+                                    >
+                                      <Trash2 className="w-3.5 h-3.5" />
+                                      <span>Delete</span>
+                                    </button>
+                                  </div>
                                 </td>
                               </tr>
                               );
@@ -5933,12 +6022,125 @@ export const ZostelHostelPortal: React.FC = () => {
                       </p>
                     </div>
                   )}
+
+                  {/* Warden / Admin Vacate Hostel & Delete Student Control */}
+                  {isWardenAuthenticated && (
+                    <div className="pt-2 border-t border-rose-200/70 mt-2 text-center">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowSmartIdModal(false);
+                          openDeleteStudentModal(viewingStudent);
+                        }}
+                        className="w-full py-2.5 px-3 rounded-2xl bg-rose-50 hover:bg-rose-600 text-rose-700 hover:text-white border border-rose-200 hover:border-rose-600 font-extrabold text-xs flex items-center justify-center gap-2 transition shadow-xs"
+                        title="Student vacated hostel? Permanently remove student from hostel roster"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>Vacate Hostel & Delete Student</span>
+                      </button>
+                    </div>
+                  )}
                 </div>
               </div>
             </div>
           </div>
         );
       })()}
+
+      {/* VACATE HOSTEL / DELETE STUDENT CONFIRMATION MODAL */}
+      {deleteStudentTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/75 backdrop-blur-sm animate-fade-in">
+          <div className="relative w-full max-w-md bg-white rounded-3xl p-6 sm:p-7 shadow-2xl border border-rose-200 overflow-hidden">
+            <button
+              type="button"
+              disabled={isDeletingStudent}
+              onClick={() => {
+                setDeleteStudentTarget(null);
+                setDeleteVacateConfirmed(false);
+              }}
+              className="absolute top-4 right-4 p-2 rounded-full hover:bg-slate-100 text-slate-400 hover:text-slate-600 transition"
+              title="Close"
+            >
+              <X className="w-5 h-5" />
+            </button>
+
+            <div className="flex items-center gap-3 mb-4">
+              <div className="w-12 h-12 rounded-2xl bg-rose-100 text-rose-600 flex items-center justify-center shrink-0">
+                <Trash2 className="w-6 h-6" />
+              </div>
+              <div>
+                <h3 className="font-display font-extrabold text-lg text-slate-900">Remove Vacated Student</h3>
+                <p className="text-xs text-slate-500">Permanent Hostel Vacate & Roster Cleanup</p>
+              </div>
+            </div>
+
+            <div className="p-4 rounded-2xl bg-rose-50/80 border border-rose-200 space-y-2 text-xs mb-4">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-bold text-slate-500 uppercase">Student Name</span>
+                <span className="font-extrabold text-slate-900 text-right">{deleteStudentTarget.name}</span>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-bold text-slate-500 uppercase">Roll Number</span>
+                <span className="font-mono font-extrabold text-rose-700">{deleteStudentTarget.roll_number || deleteStudentTarget.id}</span>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-bold text-slate-500 uppercase">Year</span>
+                <span className="inline-flex items-center gap-1.5 font-bold text-slate-800">
+                  <span>{deleteStudentTarget.year}</span>
+                  {isLateralEntryRoll(deleteStudentTarget.roll_number || deleteStudentTarget.id) && (
+                    <span className="px-1.5 py-0.5 rounded-full text-[10px] font-extrabold bg-fuchsia-100 text-fuchsia-700 border border-fuchsia-200">
+                      LE
+                    </span>
+                  )}
+                </span>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-bold text-slate-500 uppercase">Block & Room</span>
+                <span className="font-bold text-slate-800">{deleteStudentTarget.block} • {deleteStudentTarget.room}</span>
+              </div>
+            </div>
+
+            <p className="text-xs text-slate-600 leading-relaxed mb-4">
+              This will permanently remove the student&apos;s hostel account, FRS biometric face profile, outpasses, tickets, and attendance logs from Turso Cloud.
+            </p>
+
+            <label className="flex items-start gap-2.5 p-3 rounded-2xl bg-slate-50 border border-slate-200 cursor-pointer mb-5 select-none">
+              <input
+                type="checkbox"
+                checked={deleteVacateConfirmed}
+                onChange={(e) => setDeleteVacateConfirmed(e.target.checked)}
+                className="mt-0.5 w-4 h-4 accent-rose-600 rounded"
+              />
+              <span className="text-xs font-bold text-slate-700 leading-snug">
+                I confirm this student has vacated GNBVG Hostel and should be permanently removed from the roster.
+              </span>
+            </label>
+
+            <div className="grid grid-cols-2 gap-2.5">
+              <button
+                type="button"
+                disabled={isDeletingStudent}
+                onClick={() => {
+                  setDeleteStudentTarget(null);
+                  setDeleteVacateConfirmed(false);
+                }}
+                className="py-2.5 px-4 rounded-2xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs transition"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={!deleteVacateConfirmed || isDeletingStudent}
+                onClick={handleConfirmDeleteStudent}
+                className="py-2.5 px-4 rounded-2xl bg-rose-600 hover:bg-rose-700 disabled:bg-rose-300 disabled:cursor-not-allowed text-white font-extrabold text-xs flex items-center justify-center gap-1.5 shadow-sm transition"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>{isDeletingStudent ? 'Deleting...' : 'Permanently Delete Student'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* FORGOT PASSWORD MODAL */}
       {showForgotModal && (
