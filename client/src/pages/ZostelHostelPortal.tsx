@@ -43,9 +43,24 @@ import {
   Flame,
   Palette,
   Radio,
+  Plus,
+  Crosshair,
 } from 'lucide-react';
 import StudentFunHub from '../components/StudentFunHub';
 import { fireFestiveConfetti, playPopSound, playSuccessChime } from '../utils/celebration';
+import {
+  type GeoPoint,
+  MAX_GEO_POINTS,
+  MIN_GEO_RADIUS,
+  MAX_GEO_RADIUS,
+  DEFAULT_GEO_POINTS,
+  parseGeoPointsFromSettings,
+  computeGeoCenter,
+  evaluateGeofence,
+  acquirePreciseGps,
+  looksLikeSwappedIndiaCoords,
+  isValidLatLng,
+} from '../utils/geofence';
 
 type ThemePresetKey = 'aurora' | 'sunset' | 'ocean' | 'berry';
 
@@ -291,11 +306,19 @@ export const ZostelHostelPortal: React.FC = () => {
     reason: 'FRS Attendance Window is CLOSED. Attendance starts at 17:00 IST (Active hours: 05:00 PM – 07:00 PM IST).',
   });
   const [geoRadius, setGeoRadius] = useState(100);
-  const [geoQ1, setGeoQ1] = useState({ lat: 15.774450196357801, lng: 78.05467113649686 });
-  const [geoQ2, setGeoQ2] = useState({ lat: 15.774311503975998, lng: 78.05457367411404 });
-  const [geoQ3, setGeoQ3] = useState({ lat: 15.774131902250424, lng: 78.0547841514271 });
-  const [geoQ4, setGeoQ4] = useState({ lat: 15.774300528319552, lng: 78.05484117730008 });
-  const [geoCenter, setGeoCenter] = useState({ lat: 15.7742985, lng: 78.0547175 });
+  const [geoPoints, setGeoPoints] = useState<GeoPoint[]>(() => DEFAULT_GEO_POINTS.map((p) => ({ ...p })));
+  const [geoDrafts, setGeoDrafts] = useState<Array<{ id: string; label: string; latText: string; lngText: string; radiusText: string }>>(() =>
+    DEFAULT_GEO_POINTS.map((p) => ({
+      id: p.id,
+      label: p.label,
+      latText: String(p.lat),
+      lngText: String(p.lng),
+      radiusText: p.radius !== undefined ? String(p.radius) : '',
+    }))
+  );
+  const [geoCenter, setGeoCenter] = useState(() => computeGeoCenter(DEFAULT_GEO_POINTS));
+  const [isSavingGeoSettings, setIsSavingGeoSettings] = useState(false);
+  const [capturingPointId, setCapturingPointId] = useState<string | null>(null);
   const [deviceGpsTest, setDeviceGpsTest] = useState<{ testing: boolean; message: string; success?: boolean } | null>(null);
 
   // Geofence Strict Enforcement Modal
@@ -305,8 +328,11 @@ export const ZostelHostelPortal: React.FC = () => {
     allowedRadius: number;
     targetLat: number;
     targetLng: number;
+    targetLabel?: string;
     currentLat?: number;
     currentLng?: number;
+    accuracy?: number;
+    totalZones?: number;
     reason: 'OUT_OF_RANGE' | 'PERMISSION_DENIED' | 'UNAVAILABLE';
   } | null>(null);
 
@@ -357,6 +383,9 @@ export const ZostelHostelPortal: React.FC = () => {
     inside?: boolean;
     lat?: number;
     lng?: number;
+    accuracy?: number;
+    zoneLabel?: string;
+    allowedRadius?: number;
     error?: string;
   } | null>(null);
   const [idCardTilt, setIdCardTilt] = useState<{ rx: number; ry: number }>({ rx: 0, ry: 0 });
@@ -729,22 +758,22 @@ export const ZostelHostelPortal: React.FC = () => {
           if (data.settings.frs_start_time) setFrsStartTime(data.settings.frs_start_time);
           if (data.settings.frs_end_time) setFrsEndTime(data.settings.frs_end_time);
           if (data.settings.frs_window_override) setFrsWindowOverride(data.settings.frs_window_override as any);
-          if (data.settings.geo_radius_meters) setGeoRadius(parseFloat(data.settings.geo_radius_meters));
-          if (data.settings.geo_q1_lat && data.settings.geo_q1_lng) {
-            setGeoQ1({ lat: parseFloat(data.settings.geo_q1_lat), lng: parseFloat(data.settings.geo_q1_lng) });
+          if (data.settings.geo_radius_meters) {
+            const parsedRadius = parseFloat(data.settings.geo_radius_meters);
+            if (Number.isFinite(parsedRadius)) setGeoRadius(Math.round(parsedRadius));
           }
-          if (data.settings.geo_q2_lat && data.settings.geo_q2_lng) {
-            setGeoQ2({ lat: parseFloat(data.settings.geo_q2_lat), lng: parseFloat(data.settings.geo_q2_lng) });
-          }
-          if (data.settings.geo_q3_lat && data.settings.geo_q3_lng) {
-            setGeoQ3({ lat: parseFloat(data.settings.geo_q3_lat), lng: parseFloat(data.settings.geo_q3_lng) });
-          }
-          if (data.settings.geo_q4_lat && data.settings.geo_q4_lng) {
-            setGeoQ4({ lat: parseFloat(data.settings.geo_q4_lat), lng: parseFloat(data.settings.geo_q4_lng) });
-          }
-          if (data.center) {
-            setGeoCenter({ lat: data.center.lat, lng: data.center.lng });
-          }
+          const loadedPoints = parseGeoPointsFromSettings(data.settings, data.geoPoints);
+          setGeoPoints(loadedPoints);
+          setGeoDrafts(
+            loadedPoints.map((p) => ({
+              id: p.id,
+              label: p.label,
+              latText: String(p.lat),
+              lngText: String(p.lng),
+              radiusText: p.radius !== undefined ? String(p.radius) : '',
+            }))
+          );
+          setGeoCenter(computeGeoCenter(loadedPoints));
           if (data.windowStatus) {
             setWindowStatus(data.windowStatus);
           }
@@ -1343,16 +1372,12 @@ export const ZostelHostelPortal: React.FC = () => {
 
     let latitude = 0;
     let longitude = 0;
+    let gpsAccuracy = 0;
     try {
-      const pos: GeolocationPosition = await new Promise((resolve, reject) => {
-        navigator.geolocation.getCurrentPosition(resolve, reject, {
-          timeout: 7000,
-          enableHighAccuracy: true,
-          maximumAge: 0,
-        });
-      });
-      latitude = pos.coords.latitude;
-      longitude = pos.coords.longitude;
+      const gpsFix = await acquirePreciseGps({ targetAccuracy: 20, sampleMs: 2800, timeoutMs: 10000 });
+      latitude = gpsFix.latitude;
+      longitude = gpsFix.longitude;
+      gpsAccuracy = gpsFix.accuracy;
     } catch {
       setIsMarkingFRS(false);
       setFrsStep(0);
@@ -1360,8 +1385,10 @@ export const ZostelHostelPortal: React.FC = () => {
         isOpen: true,
         distance: 0,
         allowedRadius: geoRadius,
-        targetLat: geoCenter.lat,
-        targetLng: geoCenter.lng,
+        targetLat: geoPoints[0]?.lat || geoCenter.lat,
+        targetLng: geoPoints[0]?.lng || geoCenter.lng,
+        targetLabel: geoPoints[0]?.label || 'GNBVG Hostel Campus',
+        totalZones: geoPoints.length,
         reason: 'PERMISSION_DENIED',
       });
       showToast(
@@ -1372,34 +1399,30 @@ export const ZostelHostelPortal: React.FC = () => {
       return;
     }
 
-    // Precise Haversine distance calculation to GNBVG Courtyard Area
-    const dLat = ((geoCenter.lat - latitude) * Math.PI) / 180;
-    const dLon = ((geoCenter.lng - longitude) * Math.PI) / 180;
-    const a =
-      Math.sin(dLat / 2) * Math.sin(dLat / 2) +
-      Math.cos((latitude * Math.PI) / 180) *
-      Math.cos((geoCenter.lat * Math.PI) / 180) *
-      Math.sin(dLon / 2) * Math.sin(dLon / 2);
-    const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-    const distMeters = Math.round(6371000 * c);
+    // Multi-coordinate Haversine distance evaluation across all configured coordinates (up to 50)
+    const geoEval = evaluateGeofence(latitude, longitude, geoPoints, geoRadius);
+    const distMeters = geoEval.distance;
 
-    if (distMeters > geoRadius) {
+    if (!geoEval.allowed) {
       // 🚫 OUTSIDE GEOFENCE: STOP IMMEDIATELY! CAMERA DOES NOT OPEN!
       setIsMarkingFRS(false);
       setFrsStep(0);
       setGeofenceModal({
         isOpen: true,
         distance: distMeters,
-        allowedRadius: geoRadius,
-        targetLat: geoCenter.lat,
-        targetLng: geoCenter.lng,
+        allowedRadius: geoEval.allowedRadius,
+        targetLat: geoEval.nearestPoint.lat,
+        targetLng: geoEval.nearestPoint.lng,
+        targetLabel: geoEval.nearestPoint.label,
         currentLat: latitude,
         currentLng: longitude,
+        accuracy: gpsAccuracy,
+        totalZones: geoEval.totalZones,
         reason: 'OUT_OF_RANGE',
       });
       showToast(
         'Outside Hostel Geofence',
-        `You are ${distMeters}m away from the hostel. FRS is locked. Please walk to the given coordinate area (${geoCenter.lat.toFixed(4)}° N, ${geoCenter.lng.toFixed(4)}° E).`,
+        `You are ${distMeters}m away from ${geoEval.nearestPoint.label} (Allowed: ${geoEval.allowedRadius}m, GPS ±${gpsAccuracy}m). Please walk to ${geoEval.nearestPoint.lat.toFixed(5)}° N, ${geoEval.nearestPoint.lng.toFixed(5)}° E.`,
         'error'
       );
       return;
@@ -1471,6 +1494,7 @@ export const ZostelHostelPortal: React.FC = () => {
           face_descriptor: liveDescriptor,
           latitude,
           longitude,
+          gps_accuracy: gpsAccuracy,
           client_timestamp: captureTimeIST,
         }),
       });
@@ -1522,11 +1546,14 @@ export const ZostelHostelPortal: React.FC = () => {
           setGeofenceModal({
             isOpen: true,
             distance: data.gpsDistance || distMeters,
-            allowedRadius: data.allowedRadius || geoRadius,
-            targetLat: data.targetCoordinates?.lat || geoCenter.lat,
-            targetLng: data.targetCoordinates?.lng || geoCenter.lng,
+            allowedRadius: data.allowedRadius || geoEval.allowedRadius,
+            targetLat: data.targetCoordinates?.lat || geoEval.nearestPoint.lat,
+            targetLng: data.targetCoordinates?.lng || geoEval.nearestPoint.lng,
+            targetLabel: data.targetCoordinates?.label || data.nearestZone || geoEval.nearestPoint.label,
             currentLat: latitude,
             currentLng: longitude,
+            accuracy: gpsAccuracy,
+            totalZones: data.totalZones || geoPoints.length,
             reason: 'OUT_OF_RANGE',
           });
         }
@@ -1588,42 +1615,43 @@ export const ZostelHostelPortal: React.FC = () => {
     }
   };
 
-  const handlePingStudentGps = () => {
+  const handlePingStudentGps = async () => {
     if (typeof window === 'undefined' || !navigator.geolocation) {
       setStudentGpsPing({ checking: false, error: 'Geolocation unavailable on this device.' });
       return;
     }
     setStudentGpsPing({ checking: true });
-    navigator.geolocation.getCurrentPosition(
-      (pos) => {
-        const { latitude, longitude } = pos.coords;
-        const dLat = ((geoCenter.lat - latitude) * Math.PI) / 180;
-        const dLon = ((geoCenter.lng - longitude) * Math.PI) / 180;
-        const a =
-          Math.sin(dLat / 2) * Math.sin(dLat / 2) +
-          Math.cos((latitude * Math.PI) / 180) *
-            Math.cos((geoCenter.lat * Math.PI) / 180) *
-            Math.sin(dLon / 2) *
-            Math.sin(dLon / 2);
-        const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-        const distance = Math.round(6371000 * c);
-        const inside = distance <= geoRadius;
-        setStudentGpsPing({ checking: false, distance, inside, lat: latitude, lng: longitude });
-        playPopSound();
-        showToast(
-          inside ? '🟢 Inside Hostel Perimeter!' : '🔴 Outside Hostel Perimeter',
-          inside
-            ? `GPS verified ${distance}m from GNBVG courtyard (Allowed: ${geoRadius}m). Camera scanner ready!`
-            : `You are ${distance}m away. Walk inside ${geoRadius}m of ${geoCenter.lat.toFixed(4)}° N, ${geoCenter.lng.toFixed(4)}° E.`,
-          inside ? 'success' : 'warning'
-        );
-      },
-      () => {
-        setStudentGpsPing({ checking: false, error: 'Location permission denied or GPS off.' });
-        showToast('GPS Permission Needed', 'Please allow browser location access to ping your distance.', 'warning');
-      },
-      { enableHighAccuracy: true, timeout: 6000, maximumAge: 0 }
-    );
+    try {
+      const { latitude, longitude, accuracy } = await acquirePreciseGps({
+        targetAccuracy: 20,
+        sampleMs: 2800,
+        timeoutMs: 10000,
+      });
+      const evalRes = evaluateGeofence(latitude, longitude, geoPoints, geoRadius);
+      const zoneLabel = evalRes.matchedPoint?.label || evalRes.nearestPoint.label;
+      setStudentGpsPing({
+        checking: false,
+        distance: evalRes.distance,
+        inside: evalRes.allowed,
+        lat: latitude,
+        lng: longitude,
+        accuracy,
+        zoneLabel,
+        allowedRadius: evalRes.allowedRadius,
+      });
+      playPopSound();
+      const accHint = accuracy > 50 ? ` (Low GPS precision ±${accuracy}m — step near open sky if inaccurate)` : ` (GPS ±${accuracy}m)`;
+      showToast(
+        evalRes.allowed ? `🟢 Inside ${zoneLabel}!` : '🔴 Outside Hostel Perimeter',
+        evalRes.allowed
+          ? `GPS verified ${evalRes.distance}m from ${zoneLabel} (Allowed: ${evalRes.allowedRadius}m)${accHint}. Camera scanner ready!`
+          : `You are ${evalRes.distance}m away from nearest zone "${zoneLabel}"${accHint}. Walk inside ${evalRes.allowedRadius}m of ${evalRes.nearestPoint.lat.toFixed(5)}° N, ${evalRes.nearestPoint.lng.toFixed(5)}° E.`,
+        evalRes.allowed ? 'success' : 'warning'
+      );
+    } catch {
+      setStudentGpsPing({ checking: false, error: 'Location permission denied or GPS off.' });
+      showToast('GPS Permission Needed', 'Please allow browser location access and enable high-accuracy GPS.', 'warning');
+    }
   };
 
   const handleDownloadSmartIdCard = async (studentCard: StudentUser) => {
@@ -1942,8 +1970,180 @@ export const ZostelHostelPortal: React.FC = () => {
     showToast('Ticket Resolved', 'Room maintenance status set to Resolved.');
   };
 
+  const parseDraftsToPoints = (): { error?: string; points?: GeoPoint[] } => {
+    if (geoDrafts.length < 1) {
+      return { error: 'At least 1 geofence coordinate is required.' };
+    }
+    if (geoDrafts.length > MAX_GEO_POINTS) {
+      return { error: `Maximum ${MAX_GEO_POINTS} coordinates allowed.` };
+    }
+    const clean: GeoPoint[] = [];
+    for (let i = 0; i < geoDrafts.length; i++) {
+      const d = geoDrafts[i];
+      const label = d.label.trim() || `Coordinate ${i + 1}`;
+      const lat = parseFloat(d.latText.trim());
+      const lng = parseFloat(d.lngText.trim());
+      if (!isValidLatLng(lat, lng)) {
+        return { error: `Coordinate #${i + 1} (${label}) has invalid or missing Latitude / Longitude.` };
+      }
+      if (looksLikeSwappedIndiaCoords(lat, lng)) {
+        return {
+          error: `Coordinate #${i + 1} (${label}) looks swapped (Lat ${lat}, Lng ${lng}). Click "Swap Lat ↔ Lng" before saving.`,
+        };
+      }
+      const pt: GeoPoint = { id: d.id || `pt_${i + 1}`, label, lat, lng };
+      if (d.radiusText.trim() !== '') {
+        const r = parseFloat(d.radiusText.trim());
+        if (!Number.isFinite(r) || r < MIN_GEO_RADIUS || r > MAX_GEO_RADIUS) {
+          return {
+            error: `Coordinate #${i + 1} (${label}) custom radius must be between ${MIN_GEO_RADIUS}m and ${MAX_GEO_RADIUS}m.`,
+          };
+        }
+        pt.radius = Math.round(r);
+      }
+      clean.push(pt);
+    }
+    return { points: clean };
+  };
+
+  const handleAddGeoCoordinate = () => {
+    if (geoDrafts.length >= MAX_GEO_POINTS) {
+      showToast('Coordinate Limit Reached', `Maximum ${MAX_GEO_POINTS} geo-coordinates allowed.`, 'warning');
+      return;
+    }
+    const nextIdx = geoDrafts.length + 1;
+    setGeoDrafts((prev) => [
+      ...prev,
+      {
+        id: `pt_${Date.now()}_${nextIdx}`,
+        label: `Location ${nextIdx}`,
+        latText: '',
+        lngText: '',
+        radiusText: '',
+      },
+    ]);
+  };
+
+  const handleAddCurrentGpsCoordinate = async () => {
+    if (geoDrafts.length >= MAX_GEO_POINTS) {
+      showToast('Coordinate Limit Reached', `Maximum ${MAX_GEO_POINTS} geo-coordinates allowed.`, 'warning');
+      return;
+    }
+    if (typeof window === 'undefined' || !navigator.geolocation) {
+      showToast('GPS Unavailable', 'Geolocation is not supported in this browser.', 'error');
+      return;
+    }
+    setCapturingPointId('__new__');
+    try {
+      const { latitude, longitude, accuracy } = await acquirePreciseGps({
+        targetAccuracy: 15,
+        sampleMs: 3000,
+        timeoutMs: 12000,
+      });
+      const nextIdx = geoDrafts.length + 1;
+      setGeoDrafts((prev) => {
+        if (prev.length >= MAX_GEO_POINTS) return prev;
+        return [
+          ...prev,
+          {
+            id: `pt_${Date.now()}_${nextIdx}`,
+            label: `Hostel Spot ${nextIdx}`,
+            latText: latitude.toFixed(6),
+            lngText: longitude.toFixed(6),
+            radiusText: '',
+          },
+        ];
+      });
+      showToast(
+        'GPS Coordinate Added',
+        `Captured ${latitude.toFixed(6)}° N, ${longitude.toFixed(6)}° E (Accuracy ±${accuracy}m). Click Save GPS Settings to apply.`,
+        'success'
+      );
+    } catch (err: any) {
+      showToast('GPS Capture Failed', err?.message || 'Could not acquire GPS fix. Allow location permission and try again.', 'error');
+    } finally {
+      setCapturingPointId(null);
+    }
+  };
+
+  const handleCaptureGpsForRow = async (pointId: string) => {
+    if (typeof window === 'undefined' || !navigator.geolocation) {
+      showToast('GPS Unavailable', 'Geolocation is not supported in this browser.', 'error');
+      return;
+    }
+    setCapturingPointId(pointId);
+    try {
+      const { latitude, longitude, accuracy } = await acquirePreciseGps({
+        targetAccuracy: 15,
+        sampleMs: 3000,
+        timeoutMs: 12000,
+      });
+      setGeoDrafts((prev) =>
+        prev.map((row) =>
+          row.id === pointId
+            ? { ...row, latText: latitude.toFixed(6), lngText: longitude.toFixed(6) }
+            : row
+        )
+      );
+      showToast(
+        'Row GPS Updated',
+        `Filled ${latitude.toFixed(6)}° N, ${longitude.toFixed(6)}° E (Accuracy ±${accuracy}m).`,
+        'success'
+      );
+    } catch (err: any) {
+      showToast('GPS Capture Failed', err?.message || 'Could not acquire device GPS fix.', 'error');
+    } finally {
+      setCapturingPointId(null);
+    }
+  };
+
+  const handleRemoveGeoCoordinate = (pointId: string) => {
+    if (geoDrafts.length <= 1) {
+      showToast('Minimum Required', 'At least 1 coordinate must remain active for geofencing.', 'warning');
+      return;
+    }
+    setGeoDrafts((prev) => prev.filter((row) => row.id !== pointId));
+  };
+
+  const handleSwapRowLatLng = (pointId: string) => {
+    setGeoDrafts((prev) =>
+      prev.map((row) =>
+        row.id === pointId ? { ...row, latText: row.lngText, lngText: row.latText } : row
+      )
+    );
+  };
+
+  const handleCoordLatInput = (pointId: string, rawValue: string) => {
+    // Support quick paste of "lat, lng" directly from Google Maps
+    const pairMatch = rawValue.match(/^\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*$/);
+    if (pairMatch) {
+      setGeoDrafts((prev) =>
+        prev.map((row) =>
+          row.id === pointId
+            ? { ...row, latText: pairMatch[1], lngText: pairMatch[2] }
+            : row
+        )
+      );
+      return;
+    }
+    setGeoDrafts((prev) =>
+      prev.map((row) => (row.id === pointId ? { ...row, latText: rawValue } : row))
+    );
+  };
+
   // Save FRS Timings & Geofencing Settings
   const handleSaveTimingAndGeoSettings = async () => {
+    if (!Number.isFinite(geoRadius) || geoRadius < MIN_GEO_RADIUS || geoRadius > MAX_GEO_RADIUS) {
+      showToast('Invalid Radius', `Allowed geofence radius must be between ${MIN_GEO_RADIUS}m and ${MAX_GEO_RADIUS}m.`, 'error');
+      return;
+    }
+    const validation = parseDraftsToPoints();
+    if (validation.error || !validation.points) {
+      showToast('Check Coordinates', validation.error || 'One or more coordinates are invalid.', 'error');
+      return;
+    }
+
+    setIsSavingGeoSettings(true);
     try {
       const res = await fetch('/api/warden/settings', {
         method: 'POST',
@@ -1952,71 +2152,88 @@ export const ZostelHostelPortal: React.FC = () => {
           frs_start_time: frsStartTime,
           frs_end_time: frsEndTime,
           frs_window_override: frsWindowOverride,
-          geo_radius_meters: geoRadius,
-          geo_q1_lat: geoQ1.lat,
-          geo_q1_lng: geoQ1.lng,
-          geo_q2_lat: geoQ2.lat,
-          geo_q2_lng: geoQ2.lng,
-          geo_q3_lat: geoQ3.lat,
-          geo_q3_lng: geoQ3.lng,
-          geo_q4_lat: geoQ4.lat,
-          geo_q4_lng: geoQ4.lng,
-          geo_center_lat: geoCenter.lat,
-          geo_center_lng: geoCenter.lng,
+          geo_radius_meters: Math.round(geoRadius),
+          geo_points: validation.points,
         }),
       });
       const data = await res.json();
       if (data.success) {
+        const savedPoints: GeoPoint[] = Array.isArray(data.geoPoints) && data.geoPoints.length > 0
+          ? data.geoPoints
+          : validation.points;
+        setGeoPoints(savedPoints);
+        setGeoDrafts(
+          savedPoints.map((p) => ({
+            id: p.id,
+            label: p.label,
+            latText: String(p.lat),
+            lngText: String(p.lng),
+            radiusText: p.radius !== undefined ? String(p.radius) : '',
+          }))
+        );
+        setGeoCenter(computeGeoCenter(savedPoints));
         if (data.windowStatus) setWindowStatus(data.windowStatus);
-        showToast('Settings Saved', 'FRS timings and GPS coordinates updated in database.');
+        showToast(
+          'Settings Saved',
+          `FRS timings & ${savedPoints.length} geo-coordinate(s) updated in Turso Cloud.`
+        );
       } else {
         showToast('Save Failed', data.error || 'Failed to update settings.', 'error');
       }
     } catch {
-      showToast('Settings Saved', 'Saved settings locally in database.');
+      showToast('Network Error', 'Could not save geofence settings right now.', 'error');
+    } finally {
+      setIsSavingGeoSettings(false);
     }
   };
 
-  // Test Device Live GPS against GNBVG Courtyard
-  const testDeviceGps = () => {
-    if (!navigator.geolocation) {
+  // Test Device Live GPS against all configured Hostel Coordinates (live form values)
+  const testDeviceGps = async () => {
+    if (typeof window === 'undefined' || !navigator.geolocation) {
       setDeviceGpsTest({ testing: false, message: 'Geolocation is not supported by your browser.', success: false });
       return;
     }
-    setDeviceGpsTest({ testing: true, message: 'Acquiring satellite GPS fix...' });
-    navigator.geolocation.getCurrentPosition(
-      (pos) => {
-        const { latitude, longitude } = pos.coords;
-        const R = 6371000;
-        const dLat = ((geoCenter.lat - latitude) * Math.PI) / 180;
-        const dLon = ((geoCenter.lng - longitude) * Math.PI) / 180;
-        const a =
-          Math.sin(dLat / 2) * Math.sin(dLat / 2) +
-          Math.cos((latitude * Math.PI) / 180) *
-            Math.cos((geoCenter.lat * Math.PI) / 180) *
-            Math.sin(dLon / 2) *
-            Math.sin(dLon / 2);
-        const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-        const dist = Math.round(R * c);
+    setDeviceGpsTest({ testing: true, message: 'Acquiring high-accuracy satellite GPS fix...' });
+    try {
+      const { latitude, longitude, accuracy } = await acquirePreciseGps({
+        targetAccuracy: 15,
+        sampleMs: 3000,
+        timeoutMs: 12000,
+      });
 
-        const isInside = dist <= geoRadius;
-        setDeviceGpsTest({
-          testing: false,
-          success: isInside,
-          message: isInside
-            ? `Current GPS: ${latitude.toFixed(6)}° N, ${longitude.toFixed(6)}° E (${dist}m from GNBVG Center - INSIDE allowed ${geoRadius}m perimeter ✅)`
-            : `Current GPS: ${latitude.toFixed(6)}° N, ${longitude.toFixed(6)}° E (${dist}m from GNBVG Center - OUTSIDE allowed ${geoRadius}m perimeter ❌)`,
-        });
-      },
-      (err) => {
-        setDeviceGpsTest({
-          testing: false,
-          success: false,
-          message: `GPS error: ${err.message}. Please allow location permission in your browser.`,
-        });
-      },
-      { enableHighAccuracy: true, timeout: 10000 }
-    );
+      const liveFormPoints: GeoPoint[] = [];
+      geoDrafts.forEach((d, idx) => {
+        const lat = parseFloat(d.latText.trim());
+        const lng = parseFloat(d.lngText.trim());
+        if (isValidLatLng(lat, lng) && !looksLikeSwappedIndiaCoords(lat, lng)) {
+          const rParsed = parseFloat(d.radiusText.trim());
+          liveFormPoints.push({
+            id: d.id || `pt_${idx + 1}`,
+            label: d.label.trim() || `Coordinate ${idx + 1}`,
+            lat,
+            lng,
+            radius: Number.isFinite(rParsed) && rParsed >= MIN_GEO_RADIUS && rParsed <= MAX_GEO_RADIUS ? Math.round(rParsed) : undefined,
+          });
+        }
+      });
+
+      const activeTestPoints = liveFormPoints.length > 0 ? liveFormPoints : geoPoints;
+      const evalRes = evaluateGeofence(latitude, longitude, activeTestPoints, geoRadius);
+      const zoneName = evalRes.matchedPoint?.label || evalRes.nearestPoint.label;
+      setDeviceGpsTest({
+        testing: false,
+        success: evalRes.allowed,
+        message: evalRes.allowed
+          ? `Current GPS: ${latitude.toFixed(6)}° N, ${longitude.toFixed(6)}° E (±${accuracy}m accuracy) — ${evalRes.distance}m from "${zoneName}" (Allowed ${evalRes.allowedRadius}m, checked ${evalRes.totalZones} zones) — INSIDE ✅`
+          : `Current GPS: ${latitude.toFixed(6)}° N, ${longitude.toFixed(6)}° E (±${accuracy}m accuracy) — ${evalRes.distance}m from nearest "${zoneName}" (Allowed ${evalRes.allowedRadius}m, checked ${evalRes.totalZones} zones) — OUTSIDE ❌`,
+      });
+    } catch (err: any) {
+      setDeviceGpsTest({
+        testing: false,
+        success: false,
+        message: `GPS error: ${err?.message || 'Unable to acquire fix'}. Please allow location permission in your browser.`,
+      });
+    }
   };
 
   // Warden Block Geo Save
@@ -2581,7 +2798,7 @@ export const ZostelHostelPortal: React.FC = () => {
           <span className="text-slate-400">•</span>
           <span className="inline-flex items-center gap-1.5 text-amber-300">
             <ShieldCheck className="w-4 h-4" />
-            GPS GEO-FENCE ACTIVE: GNBVG COURTYARD (15.7743° N, 78.0547° E • {geoRadius}M RADIUS)
+            GPS GEO-FENCE ACTIVE: GNBVG CAMPUS ({geoPoints.length} ZONES • CENTER {geoCenter.lat.toFixed(4)}° N, {geoCenter.lng.toFixed(4)}° E • {geoRadius}M RADIUS)
           </span>
           <span className="text-slate-400">•</span>
           <span className="inline-flex items-center gap-1.5 text-coral">
@@ -3675,14 +3892,30 @@ export const ZostelHostelPortal: React.FC = () => {
                                   }`}
                                 >
                                   {studentGpsPing.inside
-                                    ? `🟢 IN RANGE (${studentGpsPing.distance}m)`
+                                    ? `🟢 IN RANGE (${studentGpsPing.distance}m${studentGpsPing.zoneLabel ? ` • ${studentGpsPing.zoneLabel}` : ''})`
                                     : `🔴 OUT OF RANGE (${studentGpsPing.distance}m)`}
+                                </span>
+                              )}
+                              {studentGpsPing && !studentGpsPing.checking && typeof studentGpsPing.accuracy === 'number' && studentGpsPing.accuracy > 0 && (
+                                <span
+                                  className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                                    studentGpsPing.accuracy > 50
+                                      ? 'bg-amber-100 text-amber-800 border border-amber-300'
+                                      : 'bg-white/80 text-teal-800 border border-teal-200'
+                                  }`}
+                                >
+                                  GPS ±{studentGpsPing.accuracy}m
                                 </span>
                               )}
                             </div>
                             <div className="text-[11px] text-teal-800 font-mono mt-0.5">
-                              Required: {geoCenter.lat.toFixed(4)}° N, {geoCenter.lng.toFixed(4)}° E • Max {geoRadius}m
+                              Active Zones: {geoPoints.length} • Center: {geoCenter.lat.toFixed(4)}° N, {geoCenter.lng.toFixed(4)}° E • Default Max {geoRadius}m
                             </div>
+                            {studentGpsPing?.accuracy && studentGpsPing.accuracy > 50 && (
+                              <div className="text-[10px] font-semibold text-amber-700 mt-0.5">
+                                Tip: GPS signal accuracy is ±{studentGpsPing.accuracy}m. Step near an open window/courtyard for sharper fix.
+                              </div>
+                            )}
                             {studentGpsPing?.error && (
                               <div className="text-[10px] font-bold text-rose-600 mt-0.5">{studentGpsPing.error}</div>
                             )}
@@ -5498,154 +5731,231 @@ export const ZostelHostelPortal: React.FC = () => {
                         </div>
                       </div>
 
-                      {/* Section 2: GNBVG Courtyard 4-Point GPS Geofencing (q1, q2, q3, q4) */}
+                      {/* Section 2: Multi-Coordinate GPS Geofencing Manager (Up to 50 Coordinates) */}
                       <div className="bg-white rounded-3xl p-6 border border-slate-200 shadow-sm space-y-5">
-                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
                           <div>
-                            <div className="flex items-center gap-2">
+                            <div className="flex flex-wrap items-center gap-2.5">
                               <span className="w-8 h-8 rounded-2xl bg-tealhostel/10 text-tealhostel flex items-center justify-center font-bold">
                                 📍
                               </span>
                               <h4 className="font-display font-extrabold text-lg text-slate-900">
-                                GNBVG Courtyard GPS Boundary Coordinates
+                                Authorized Hostel GPS Coordinates
                               </h4>
+                              <span
+                                className={`px-2.5 py-0.5 rounded-full text-xs font-extrabold border ${
+                                  geoDrafts.length >= MAX_GEO_POINTS
+                                    ? 'bg-amber-50 text-amber-800 border-amber-300'
+                                    : 'bg-teal-50 text-teal-800 border-teal-200'
+                                }`}
+                              >
+                                {geoDrafts.length} / {MAX_GEO_POINTS} Coordinates
+                              </span>
                             </div>
                             <p className="text-xs text-slate-500 mt-1">
-                              Current official 4 boundary corners and courtyard center for GNBVG Hostel, GPREC Kurnool.
+                              Students are verified if inside the allowed radius of <strong>any</strong> configured coordinate (courtyard corners, blocks, gates, mess). Supports paste of <code className="bg-slate-100 px-1 rounded">lat, lng</code> from Google Maps.
                             </p>
                           </div>
-                          <div className="flex items-center gap-2">
-                            <span className="text-xs font-bold text-slate-600">Courtyard Center:</span>
-                            <span className="px-3 py-1 bg-slate-100 rounded-lg text-xs font-mono font-bold text-slate-800">
-                              {geoCenter.lat.toFixed(6)}° N, {geoCenter.lng.toFixed(6)}° E
+
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="px-3 py-1.5 bg-slate-100 rounded-xl text-[11px] font-mono font-bold text-slate-700">
+                              Center: {geoCenter.lat.toFixed(6)}° N, {geoCenter.lng.toFixed(6)}° E
                             </span>
+                            <button
+                              type="button"
+                              onClick={handleAddCurrentGpsCoordinate}
+                              disabled={geoDrafts.length >= MAX_GEO_POINTS || capturingPointId === '__new__'}
+                              className="px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-xs font-bold transition flex items-center gap-1.5 shadow-sm"
+                            >
+                              <Crosshair className={`w-3.5 h-3.5 ${capturingPointId === '__new__' ? 'animate-spin' : ''}`} />
+                              <span>{capturingPointId === '__new__' ? 'Capturing GPS...' : '+ Add My Current GPS'}</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={handleAddGeoCoordinate}
+                              disabled={geoDrafts.length >= MAX_GEO_POINTS}
+                              className="px-3.5 py-2 rounded-xl bg-teal-600 hover:bg-teal-700 disabled:opacity-50 text-white text-xs font-bold transition flex items-center gap-1.5 shadow-sm"
+                            >
+                              <Plus className="w-3.5 h-3.5" />
+                              <span>{geoDrafts.length >= MAX_GEO_POINTS ? `Max ${MAX_GEO_POINTS} Reached` : '+ Add Coordinate'}</span>
+                            </button>
                           </div>
                         </div>
 
-                        {/* 4 Quadrant Corner Points Grid */}
-                        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-                          {/* Q1 */}
-                          <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 space-y-2">
-                            <div className="flex items-center justify-between">
-                              <span className="font-bold text-xs text-slate-900">Corner Q1 (North-East)</span>
-                              <span className="text-[10px] bg-teal-100 text-teal-800 px-2 py-0.5 rounded-full font-bold">Point 1</span>
-                            </div>
-                            <div>
-                              <span className="text-[10px] text-slate-400 uppercase font-bold block">Latitude</span>
-                              <input
-                                type="text"
-                                value={geoQ1.lat}
-                                onChange={(e) => setGeoQ1({ ...geoQ1, lat: parseFloat(e.target.value) || 0 })}
-                                className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-mono font-bold"
-                              />
-                            </div>
-                            <div>
-                              <span className="text-[10px] text-slate-400 uppercase font-bold block">Longitude</span>
-                              <input
-                                type="text"
-                                value={geoQ1.lng}
-                                onChange={(e) => setGeoQ1({ ...geoQ1, lng: parseFloat(e.target.value) || 0 })}
-                                className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-mono font-bold"
-                              />
-                            </div>
-                          </div>
+                        {/* Up to 50 Dynamic Coordinate Cards Grid */}
+                        <div className="max-h-[540px] overflow-y-auto pr-1 grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+                          {geoDrafts.map((pt, idx) => {
+                            const latNum = parseFloat(pt.latText.trim());
+                            const lngNum = parseFloat(pt.lngText.trim());
+                            const hasAnyInput = pt.latText.trim() !== '' || pt.lngText.trim() !== '';
+                            const validCoords = isValidLatLng(latNum, lngNum);
+                            const swappedCoords = looksLikeSwappedIndiaCoords(latNum, lngNum);
 
-                          {/* Q2 */}
-                          <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 space-y-2">
-                            <div className="flex items-center justify-between">
-                              <span className="font-bold text-xs text-slate-900">Corner Q2 (North-West)</span>
-                              <span className="text-[10px] bg-teal-100 text-teal-800 px-2 py-0.5 rounded-full font-bold">Point 2</span>
-                            </div>
-                            <div>
-                              <span className="text-[10px] text-slate-400 uppercase font-bold block">Latitude</span>
-                              <input
-                                type="text"
-                                value={geoQ2.lat}
-                                onChange={(e) => setGeoQ2({ ...geoQ2, lat: parseFloat(e.target.value) || 0 })}
-                                className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-mono font-bold"
-                              />
-                            </div>
-                            <div>
-                              <span className="text-[10px] text-slate-400 uppercase font-bold block">Longitude</span>
-                              <input
-                                type="text"
-                                value={geoQ2.lng}
-                                onChange={(e) => setGeoQ2({ ...geoQ2, lng: parseFloat(e.target.value) || 0 })}
-                                className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-mono font-bold"
-                              />
-                            </div>
-                          </div>
+                            return (
+                              <div
+                                key={pt.id}
+                                className={`p-4 rounded-2xl border space-y-2.5 transition ${
+                                  swappedCoords
+                                    ? 'bg-amber-50/70 border-amber-300'
+                                    : hasAnyInput && !validCoords
+                                    ? 'bg-rose-50/70 border-rose-300'
+                                    : 'bg-slate-50 border-slate-200'
+                                }`}
+                              >
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="text-[10px] bg-teal-100 text-teal-800 px-2 py-0.5 rounded-full font-extrabold shrink-0">
+                                    Zone #{idx + 1}
+                                  </span>
+                                  <input
+                                    type="text"
+                                    value={pt.label}
+                                    placeholder={`Location ${idx + 1}`}
+                                    onChange={(e) => {
+                                      const val = e.target.value;
+                                      setGeoDrafts((prev) =>
+                                        prev.map((row) => (row.id === pt.id ? { ...row, label: val } : row))
+                                      );
+                                    }}
+                                    className="flex-1 min-w-0 px-2 py-1 rounded-lg border border-slate-200 bg-white text-xs font-bold text-slate-900 focus:border-tealhostel outline-none"
+                                  />
+                                  {geoDrafts.length > 1 && (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleRemoveGeoCoordinate(pt.id)}
+                                      className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition shrink-0"
+                                      title="Remove coordinate"
+                                    >
+                                      <Trash2 className="w-3.5 h-3.5" />
+                                    </button>
+                                  )}
+                                </div>
 
-                          {/* Q3 */}
-                          <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 space-y-2">
-                            <div className="flex items-center justify-between">
-                              <span className="font-bold text-xs text-slate-900">Corner Q3 (South-West)</span>
-                              <span className="text-[10px] bg-teal-100 text-teal-800 px-2 py-0.5 rounded-full font-bold">Point 3</span>
-                            </div>
-                            <div>
-                              <span className="text-[10px] text-slate-400 uppercase font-bold block">Latitude</span>
-                              <input
-                                type="text"
-                                value={geoQ3.lat}
-                                onChange={(e) => setGeoQ3({ ...geoQ3, lat: parseFloat(e.target.value) || 0 })}
-                                className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-mono font-bold"
-                              />
-                            </div>
-                            <div>
-                              <span className="text-[10px] text-slate-400 uppercase font-bold block">Longitude</span>
-                              <input
-                                type="text"
-                                value={geoQ3.lng}
-                                onChange={(e) => setGeoQ3({ ...geoQ3, lng: parseFloat(e.target.value) || 0 })}
-                                className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-mono font-bold"
-                              />
-                            </div>
-                          </div>
+                                <div className="grid grid-cols-2 gap-2">
+                                  <div>
+                                    <span className="text-[10px] text-slate-400 uppercase font-bold block mb-0.5">
+                                      Latitude (° N)
+                                    </span>
+                                    <input
+                                      type="text"
+                                      value={pt.latText}
+                                      placeholder="15.774300"
+                                      onChange={(e) => handleCoordLatInput(pt.id, e.target.value)}
+                                      className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-mono font-bold focus:border-tealhostel outline-none"
+                                    />
+                                  </div>
+                                  <div>
+                                    <span className="text-[10px] text-slate-400 uppercase font-bold block mb-0.5">
+                                      Longitude (° E)
+                                    </span>
+                                    <input
+                                      type="text"
+                                      value={pt.lngText}
+                                      placeholder="78.054700"
+                                      onChange={(e) => {
+                                        const val = e.target.value;
+                                        setGeoDrafts((prev) =>
+                                          prev.map((row) => (row.id === pt.id ? { ...row, lngText: val } : row))
+                                        );
+                                      }}
+                                      className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-mono font-bold focus:border-tealhostel outline-none"
+                                    />
+                                  </div>
+                                </div>
 
-                          {/* Q4 */}
-                          <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 space-y-2">
-                            <div className="flex items-center justify-between">
-                              <span className="font-bold text-xs text-slate-900">Corner Q4 (South-East)</span>
-                              <span className="text-[10px] bg-teal-100 text-teal-800 px-2 py-0.5 rounded-full font-bold">Point 4</span>
-                            </div>
-                            <div>
-                              <span className="text-[10px] text-slate-400 uppercase font-bold block">Latitude</span>
-                              <input
-                                type="text"
-                                value={geoQ4.lat}
-                                onChange={(e) => setGeoQ4({ ...geoQ4, lat: parseFloat(e.target.value) || 0 })}
-                                className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-mono font-bold"
-                              />
-                            </div>
-                            <div>
-                              <span className="text-[10px] text-slate-400 uppercase font-bold block">Longitude</span>
-                              <input
-                                type="text"
-                                value={geoQ4.lng}
-                                onChange={(e) => setGeoQ4({ ...geoQ4, lng: parseFloat(e.target.value) || 0 })}
-                                className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-mono font-bold"
-                              />
-                            </div>
-                          </div>
+                                <div className="flex items-end justify-between gap-2 pt-0.5">
+                                  <div className="w-28">
+                                    <span className="text-[10px] text-slate-400 uppercase font-bold block mb-0.5">
+                                      Radius (m)
+                                    </span>
+                                    <input
+                                      type="number"
+                                      min={MIN_GEO_RADIUS}
+                                      max={MAX_GEO_RADIUS}
+                                      value={pt.radiusText}
+                                      placeholder={`${geoRadius}m`}
+                                      onChange={(e) => {
+                                        const val = e.target.value;
+                                        setGeoDrafts((prev) =>
+                                          prev.map((row) => (row.id === pt.id ? { ...row, radiusText: val } : row))
+                                        );
+                                      }}
+                                      className="w-full px-2 py-1 rounded-lg border border-slate-200 bg-white text-xs font-mono font-bold focus:border-tealhostel outline-none"
+                                    />
+                                  </div>
+
+                                  <div className="flex items-center gap-1.5">
+                                    <button
+                                      type="button"
+                                      onClick={() => handleCaptureGpsForRow(pt.id)}
+                                      disabled={capturingPointId === pt.id}
+                                      className="px-2.5 py-1.5 rounded-lg bg-white hover:bg-indigo-50 text-indigo-700 border border-indigo-200 text-[11px] font-bold flex items-center gap-1 transition disabled:opacity-50"
+                                      title="Fill from my current GPS"
+                                    >
+                                      <Crosshair className={`w-3 h-3 ${capturingPointId === pt.id ? 'animate-spin' : ''}`} />
+                                      <span>Use GPS</span>
+                                    </button>
+                                    {validCoords && !swappedCoords && (
+                                      <a
+                                        href={`https://www.google.com/maps?q=${latNum},${lngNum}`}
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        className="px-2 py-1.5 rounded-lg bg-white hover:bg-slate-100 text-slate-600 border border-slate-200 text-[11px] font-bold flex items-center gap-1 transition"
+                                        title="Verify coordinate on Google Maps"
+                                      >
+                                        <ExternalLink className="w-3 h-3" />
+                                        <span>Map</span>
+                                      </a>
+                                    )}
+                                  </div>
+                                </div>
+
+                                {swappedCoords && (
+                                  <div className="p-2 rounded-xl bg-amber-100 border border-amber-300 flex items-center justify-between gap-2">
+                                    <span className="text-[11px] font-bold text-amber-900">
+                                      Lat &amp; Lng appear swapped!
+                                    </span>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleSwapRowLatLng(pt.id)}
+                                      className="px-2 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[10px] font-extrabold shrink-0"
+                                    >
+                                      Swap Lat ↔ Lng
+                                    </button>
+                                  </div>
+                                )}
+
+                                {hasAnyInput && !validCoords && (
+                                  <div className="text-[11px] font-bold text-rose-700">
+                                    Enter valid numeric Latitude (-90..90) and Longitude (-180..180).
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
                         </div>
 
-                        {/* Radius Buffer & Live GPS Tester */}
+                        {/* Default Radius Buffer, Live GPS Tester & Save Button */}
                         <div className="p-5 rounded-2xl bg-slate-50 border border-slate-200 flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
                           <div className="flex items-center gap-4">
                             <div>
                               <label className="block text-[11px] font-bold uppercase text-slate-600 mb-1">
-                                Allowed Geofence Radius (Meters)
+                                Default Allowed Geofence Radius (Meters)
                               </label>
                               <div className="flex items-center gap-2">
                                 <input
                                   type="number"
-                                  min="20"
-                                  max="500"
+                                  min={MIN_GEO_RADIUS}
+                                  max={MAX_GEO_RADIUS}
                                   value={geoRadius}
-                                  onChange={(e) => setGeoRadius(parseInt(e.target.value, 10) || 100)}
+                                  onChange={(e) => {
+                                    const val = parseInt(e.target.value, 10);
+                                    setGeoRadius(Number.isFinite(val) ? val : 100);
+                                  }}
                                   className="w-24 px-3 py-2 rounded-xl border border-slate-300 bg-white text-sm font-bold font-mono"
                                 />
-                                <span className="text-xs text-slate-500 font-medium">meters buffer from courtyard</span>
+                                <span className="text-xs text-slate-500 font-medium">
+                                  meters around each coordinate (unless row sets custom radius)
+                                </span>
                               </div>
                             </div>
                           </div>
@@ -5662,10 +5972,15 @@ export const ZostelHostelPortal: React.FC = () => {
                             <button
                               type="button"
                               onClick={handleSaveTimingAndGeoSettings}
-                              className="px-5 py-2.5 rounded-xl bg-tealhostel hover:bg-tealhostel-dark text-white text-xs font-bold transition shadow-sm flex items-center gap-1.5"
+                              disabled={isSavingGeoSettings}
+                              className="px-5 py-2.5 rounded-xl bg-tealhostel hover:bg-tealhostel-dark disabled:opacity-60 text-white text-xs font-bold transition shadow-sm flex items-center gap-1.5"
                             >
                               <Save className="w-4 h-4" />
-                              <span>Save GPS Settings</span>
+                              <span>
+                                {isSavingGeoSettings
+                                  ? 'Saving Coordinates...'
+                                  : `Save All ${geoDrafts.length} Coordinates & GPS Settings`}
+                              </span>
                             </button>
                           </div>
                         </div>
@@ -6364,23 +6679,23 @@ export const ZostelHostelPortal: React.FC = () => {
 
             {/* Coordinate Telemetry Box */}
             <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 space-y-3 mb-5">
-              <div className="flex items-center justify-between text-xs">
+              <div className="flex items-center justify-between text-xs gap-2">
                 <span className="text-slate-500 font-semibold flex items-center gap-1.5">
-                  <Navigation className="w-4 h-4 text-coral" />
-                  Required Coordinates:
+                  <Compass className="w-4 h-4 text-indigo-500 shrink-0" />
+                  Nearest Authorized Zone:
                 </span>
-                <span className="font-mono font-extrabold text-slate-900">
-                  {geofenceModal.targetLat.toFixed(4)}° N, {geofenceModal.targetLng.toFixed(4)}° E
+                <span className="font-bold text-slate-900 text-right">
+                  {geofenceModal.targetLabel || 'GNBVG Hostel Campus / Courtyard Area'}
                 </span>
               </div>
 
-              <div className="flex items-center justify-between text-xs">
+              <div className="flex items-center justify-between text-xs border-t border-slate-200 pt-2.5 gap-2">
                 <span className="text-slate-500 font-semibold flex items-center gap-1.5">
-                  <Compass className="w-4 h-4 text-indigo-500" />
-                  Authorized Location:
+                  <Navigation className="w-4 h-4 text-coral shrink-0" />
+                  Required Coordinates:
                 </span>
-                <span className="font-bold text-slate-800">
-                  GNBVG Hostel Campus / Courtyard Area
+                <span className="font-mono font-extrabold text-slate-900">
+                  {geofenceModal.targetLat.toFixed(5)}° N, {geofenceModal.targetLng.toFixed(5)}° E
                 </span>
               </div>
 
@@ -6393,19 +6708,29 @@ export const ZostelHostelPortal: React.FC = () => {
                 </div>
               )}
 
-              <div className="flex items-center justify-between text-xs border-t border-slate-200 pt-2.5">
+              <div className="flex items-center justify-between text-xs border-t border-slate-200 pt-2.5 gap-2">
                 <span className="text-slate-500 font-semibold">Allowed Perimeter:</span>
-                <span className="font-mono font-bold text-emerald-700">
-                  Within {geofenceModal.allowedRadius} meters of coordinate center
+                <span className="font-mono font-bold text-emerald-700 text-right">
+                  Within {geofenceModal.allowedRadius}m{geofenceModal.totalZones ? ` (${geofenceModal.totalZones} zones checked)` : ''}
                 </span>
               </div>
 
               {geofenceModal.currentLat && geofenceModal.currentLng && (
-                <div className="flex items-center justify-between text-[11px] border-t border-slate-200 pt-2.5 text-slate-400">
-                  <span>Detected GPS:</span>
-                  <span className="font-mono">
-                    {geofenceModal.currentLat.toFixed(5)}° N, {geofenceModal.currentLng.toFixed(5)}° E
-                  </span>
+                <div className="flex flex-col gap-1 border-t border-slate-200 pt-2.5 text-[11px] text-slate-500">
+                  <div className="flex items-center justify-between gap-2">
+                    <span>Detected GPS:</span>
+                    <span className="font-mono font-semibold text-slate-700">
+                      {geofenceModal.currentLat.toFixed(5)}° N, {geofenceModal.currentLng.toFixed(5)}° E
+                      {typeof geofenceModal.accuracy === 'number' && geofenceModal.accuracy > 0
+                        ? ` (±${geofenceModal.accuracy}m)`
+                        : ''}
+                    </span>
+                  </div>
+                  {typeof geofenceModal.accuracy === 'number' && geofenceModal.accuracy > 50 && (
+                    <span className="text-[10px] font-semibold text-amber-700">
+                      Tip: GPS accuracy was ±{geofenceModal.accuracy}m (cell/Wi-Fi). Step into open sky or wait 5 seconds and re-check.
+                    </span>
+                  )}
                 </div>
               )}
             </div>
@@ -6430,7 +6755,7 @@ export const ZostelHostelPortal: React.FC = () => {
                 className="w-full py-3 px-4 rounded-2xl border border-slate-200 hover:bg-slate-50 text-slate-700 font-bold text-xs flex items-center justify-center gap-2 transition"
               >
                 <ExternalLink className="w-4 h-4 text-slate-500" />
-                <span>Open Hostel Coordinates in Google Maps ({geofenceModal.targetLat.toFixed(4)}, {geofenceModal.targetLng.toFixed(4)})</span>
+                <span>Open Nearest Zone in Google Maps ({geofenceModal.targetLat.toFixed(5)}, {geofenceModal.targetLng.toFixed(5)})</span>
               </a>
 
               <button

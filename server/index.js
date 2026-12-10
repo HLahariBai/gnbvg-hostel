@@ -303,6 +303,200 @@ function calculateHaversineDistanceMeters(lat1, lon1, lat2, lon2) {
   return R * c;
 }
 
+const MAX_GEO_POINTS = 50;
+const MIN_GEO_RADIUS = 5;
+const MAX_GEO_RADIUS = 5000;
+const DEFAULT_GEO_RADIUS = 100;
+
+const DEFAULT_GEO_POINTS = [
+  { id: 'q1', label: 'Corner Q1 (North-East)', lat: 15.774450196357801, lng: 78.05467113649686 },
+  { id: 'q2', label: 'Corner Q2 (North-West)', lat: 15.774311503975998, lng: 78.05457367411404 },
+  { id: 'q3', label: 'Corner Q3 (South-West)', lat: 15.773975079692388, lng: 78.05488957846367 },
+  { id: 'q4', label: 'Corner Q4 (South-East)', lat: 15.774300528319552, lng: 78.05484117730008 },
+];
+
+function looksLikeSwappedIndiaCoords(lat, lng) {
+  return Number.isFinite(lat) && Number.isFinite(lng) && lat > 50 && lat <= 90 && lng > 5 && lng < 40;
+}
+
+function isValidLatLng(lat, lng) {
+  return (
+    Number.isFinite(lat) &&
+    Number.isFinite(lng) &&
+    lat >= -90 &&
+    lat <= 90 &&
+    lng >= -180 &&
+    lng <= 180 &&
+    !(lat === 0 && lng === 0)
+  );
+}
+
+function clampGeoRadius(raw, fallback = DEFAULT_GEO_RADIUS) {
+  const n = typeof raw === 'number' ? raw : parseFloat(String(raw ?? ''));
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(MAX_GEO_RADIUS, Math.max(MIN_GEO_RADIUS, Math.round(n)));
+}
+
+function sanitizeGeoPoint(raw, idx) {
+  if (!raw || typeof raw !== 'object') return null;
+  let lat = typeof raw.lat === 'number' ? raw.lat : parseFloat(String(raw.lat ?? ''));
+  let lng = typeof raw.lng === 'number' ? raw.lng : parseFloat(String(raw.lng ?? ''));
+  if (!isValidLatLng(lat, lng)) return null;
+  if (looksLikeSwappedIndiaCoords(lat, lng)) {
+    const tmp = lat;
+    lat = lng;
+    lng = tmp;
+  }
+  const label = String(raw.label ?? '').trim() || `Coordinate ${idx + 1}`;
+  const id = String(raw.id ?? '').trim() || `pt_${idx + 1}`;
+  const pt = { id, label, lat, lng };
+  if (raw.radius !== undefined && raw.radius !== null && String(raw.radius).trim() !== '') {
+    const r = typeof raw.radius === 'number' ? raw.radius : parseFloat(String(raw.radius));
+    if (Number.isFinite(r) && r >= MIN_GEO_RADIUS && r <= MAX_GEO_RADIUS) {
+      pt.radius = Math.round(r);
+    }
+  }
+  return pt;
+}
+
+function parseGeoPointsFromSettings(settings) {
+  if (settings && settings.geo_points_json) {
+    try {
+      const parsed = JSON.parse(settings.geo_points_json);
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        const cleaned = parsed
+          .slice(0, MAX_GEO_POINTS)
+          .map((p, idx) => sanitizeGeoPoint(p, idx))
+          .filter(Boolean);
+        if (cleaned.length > 0) return cleaned;
+      }
+    } catch {}
+  }
+
+  const legacyDefs = [
+    { id: 'q1', label: 'Corner Q1 (North-East)', latKey: 'geo_q1_lat', lngKey: 'geo_q1_lng' },
+    { id: 'q2', label: 'Corner Q2 (North-West)', latKey: 'geo_q2_lat', lngKey: 'geo_q2_lng' },
+    { id: 'q3', label: 'Corner Q3 (South-West)', latKey: 'geo_q3_lat', lngKey: 'geo_q3_lng' },
+    { id: 'q4', label: 'Corner Q4 (South-East)', latKey: 'geo_q4_lat', lngKey: 'geo_q4_lng' },
+  ];
+  const legacy = [];
+  legacyDefs.forEach((def, idx) => {
+    if (settings && settings[def.latKey] !== undefined && settings[def.lngKey] !== undefined) {
+      const pt = sanitizeGeoPoint(
+        { id: def.id, label: def.label, lat: settings[def.latKey], lng: settings[def.lngKey] },
+        idx
+      );
+      if (pt) legacy.push(pt);
+    }
+  });
+  if (legacy.length > 0) return legacy;
+  return DEFAULT_GEO_POINTS.map((p) => ({ ...p }));
+}
+
+function computeGeoCenter(points) {
+  const list = points && points.length > 0 ? points : DEFAULT_GEO_POINTS;
+  let sumLat = 0;
+  let sumLng = 0;
+  for (const pt of list) {
+    sumLat += pt.lat;
+    sumLng += pt.lng;
+  }
+  return {
+    lat: Number((sumLat / list.length).toFixed(7)),
+    lng: Number((sumLng / list.length).toFixed(7)),
+  };
+}
+
+function validateGeoPointsInput(rawList) {
+  if (!Array.isArray(rawList) || rawList.length < 1) {
+    return { error: 'At least 1 geofence coordinate is required.' };
+  }
+  if (rawList.length > MAX_GEO_POINTS) {
+    return { error: `Maximum ${MAX_GEO_POINTS} geofence coordinates allowed (received ${rawList.length}).` };
+  }
+  const clean = [];
+  for (let i = 0; i < rawList.length; i++) {
+    const raw = rawList[i];
+    if (!raw || typeof raw !== 'object') {
+      return { error: `Coordinate #${i + 1} is invalid.` };
+    }
+    const label = String(raw.label ?? '').trim() || `Coordinate ${i + 1}`;
+    const lat = typeof raw.lat === 'number' ? raw.lat : parseFloat(String(raw.lat ?? ''));
+    const lng = typeof raw.lng === 'number' ? raw.lng : parseFloat(String(raw.lng ?? ''));
+    if (!isValidLatLng(lat, lng)) {
+      return { error: `Coordinate #${i + 1} (${label}) has invalid latitude or longitude.` };
+    }
+    if (looksLikeSwappedIndiaCoords(lat, lng)) {
+      return {
+        error: `Coordinate #${i + 1} (${label}) appears to have Latitude (${lat}) and Longitude (${lng}) swapped.`,
+      };
+    }
+    const id = String(raw.id ?? '').trim() || `pt_${i + 1}`;
+    const pt = { id, label, lat, lng };
+    if (raw.radius !== undefined && raw.radius !== null && String(raw.radius).trim() !== '') {
+      const r = typeof raw.radius === 'number' ? raw.radius : parseFloat(String(raw.radius));
+      if (!Number.isFinite(r) || r < MIN_GEO_RADIUS || r > MAX_GEO_RADIUS) {
+        return {
+          error: `Coordinate #${i + 1} (${label}) radius must be between ${MIN_GEO_RADIUS}m and ${MAX_GEO_RADIUS}m.`,
+        };
+      }
+      pt.radius = Math.round(r);
+    }
+    clean.push(pt);
+  }
+  return { points: clean };
+}
+
+function evaluateGeofence(userLat, userLng, points, defaultRadius = DEFAULT_GEO_RADIUS) {
+  const activePoints = points && points.length > 0 ? points : DEFAULT_GEO_POINTS;
+  const globalRadius = clampGeoRadius(defaultRadius, DEFAULT_GEO_RADIUS);
+
+  let nearestPoint = activePoints[0];
+  let minDistance = Infinity;
+  let minEffectiveRadius = globalRadius;
+
+  let matchedPoint = null;
+  let matchedDistance = Infinity;
+  let matchedRadius = globalRadius;
+
+  for (const pt of activePoints) {
+    const effRadius = clampGeoRadius(pt.radius, globalRadius);
+    const dist = calculateHaversineDistanceMeters(userLat, userLng, pt.lat, pt.lng);
+
+    if (dist < minDistance) {
+      minDistance = dist;
+      nearestPoint = pt;
+      minEffectiveRadius = effRadius;
+    }
+
+    if (dist <= effRadius && dist < matchedDistance) {
+      matchedDistance = dist;
+      matchedPoint = pt;
+      matchedRadius = effRadius;
+    }
+  }
+
+  if (matchedPoint) {
+    return {
+      allowed: true,
+      distance: Math.round(matchedDistance),
+      allowedRadius: matchedRadius,
+      nearestPoint: matchedPoint,
+      matchedPoint,
+      totalZones: activePoints.length,
+    };
+  }
+
+  return {
+    allowed: false,
+    distance: Math.round(minDistance),
+    allowedRadius: minEffectiveRadius,
+    nearestPoint,
+    matchedPoint: null,
+    totalZones: activePoints.length,
+  };
+}
+
 function getSetting(key, defaultValue = '') {
   try {
     const row = db.prepare('SELECT value FROM hostel_settings WHERE key = ?').get(key);
@@ -1181,6 +1375,50 @@ function handleMarkAttendance(req, res) {
       });
     }
 
+    // Multi-coordinate geofencing verification (up to 50 Warden-configured coordinates)
+    if (
+      typeof latitude !== 'number' ||
+      typeof longitude !== 'number' ||
+      !isValidLatLng(latitude, longitude)
+    ) {
+      return res.status(400).json({
+        success: false,
+        error: 'GPS location coordinates are required. FRS attendance cannot be recorded without GPS verification.',
+      });
+    }
+
+    const settingRows = db.prepare('SELECT key, value FROM hostel_settings').all();
+    const settingsMap = {};
+    for (const r of settingRows) settingsMap[r.key] = r.value;
+
+    const geoPoints = parseGeoPointsFromSettings(settingsMap);
+    const allowedRadiusDefault = clampGeoRadius(settingsMap.geo_radius_meters, DEFAULT_GEO_RADIUS);
+    const geoEval = evaluateGeofence(latitude, longitude, geoPoints, allowedRadiusDefault);
+    const gpsDistance = geoEval.distance;
+    const allowedRadius = geoEval.allowedRadius;
+    const isGeofenceBreach = !geoEval.allowed;
+
+    if (isGeofenceBreach) {
+      console.log(`[GEOFENCE REJECTION] ${student.roll_number} (${student.name}) rejected: ${gpsDistance}m away from ${geoEval.nearestPoint.label} (Allowed: ${allowedRadius}m).`);
+      return res.status(403).json({
+        success: false,
+        isGeofenceBreach: true,
+        gpsDistance,
+        allowedRadius,
+        nearestZone: geoEval.nearestPoint.label,
+        totalZones: geoEval.totalZones,
+        error: `Geofence Violation: You are ${gpsDistance}m away from ${geoEval.nearestPoint.label} (Allowed: ${allowedRadius}m). FRS attendance rejected. Please go to the given coordinate area (${geoEval.nearestPoint.lat.toFixed(5)}° N, ${geoEval.nearestPoint.lng.toFixed(5)}° E) to scan your face.`,
+        targetCoordinates: {
+          lat: geoEval.nearestPoint.lat,
+          lng: geoEval.nearestPoint.lng,
+          label: geoEval.nearestPoint.label,
+        },
+      });
+    }
+
+    const matchedZoneLabel = geoEval.matchedPoint?.label || geoEval.nearestPoint.label;
+    console.log(`[GEOFENCE VERIFIED] ${student.roll_number} (${student.name}) is within ${gpsDistance}m of ${matchedZoneLabel} (Allowed: ${allowedRadius}m).`);
+
     let enrolledDescriptor;
     try {
       enrolledDescriptor = JSON.parse(student.face_descriptor);
@@ -1200,38 +1438,6 @@ function handleMarkAttendance(req, res) {
       });
     }
 
-    // Geofencing verification (Silent Warden Alert on Breach)
-    const blockName = student.block || 'Anuradha-C';
-    const block = db.prepare('SELECT * FROM hostel_blocks WHERE block_name = ?').get(blockName);
-    const blockLat = block && block.latitude ? block.latitude : 15.7743;
-    const blockLng = block && block.longitude ? block.longitude : 78.0547;
-    const allowedRadius = parseFloat(getSetting('geo_radius_meters', String(block?.radius_meters || 100.0)));
-
-    let gpsDistance = 0;
-    if (typeof latitude === 'number' && typeof longitude === 'number' && !isNaN(latitude) && !isNaN(longitude)) {
-      gpsDistance = calculateHaversineDistanceMeters(latitude, longitude, blockLat, blockLng);
-    } else {
-      return res.status(400).json({
-        success: false,
-        error: 'GPS location coordinates are required. FRS attendance cannot be recorded without GPS verification.',
-      });
-    }
-
-    const isGeofenceBreach = gpsDistance > allowedRadius;
-
-    if (isGeofenceBreach) {
-      console.log(`[GEOFENCE REJECTION] ${student.roll_number} (${student.name}) rejected: ${Math.round(gpsDistance)}m away from ${blockName} (Allowed: ${allowedRadius}m).`);
-      return res.status(403).json({
-        success: false,
-        isGeofenceBreach: true,
-        gpsDistance: Math.round(gpsDistance),
-        allowedRadius,
-        error: `Geofence Violation: You are ${Math.round(gpsDistance)}m away from ${blockName} Block. FRS attendance rejected. Please go to the given coordinate area (${blockLat.toFixed(4)}° N, ${blockLng.toFixed(4)}° E) to scan your face.`,
-        targetCoordinates: { lat: blockLat, lng: blockLng },
-      });
-    }
-
-    console.log(`[GEOFENCE VERIFIED] ${student.roll_number} (${student.name}) is within ${Math.round(gpsDistance)}m of ${blockName} (Allowed: ${allowedRadius}m). Status: Present.`);
     const recordStatus = 'Present';
 
     // Duplicate detection: If student marks attendance 2-3 times today, detect duplicate and keep only 1 record
@@ -1280,12 +1486,14 @@ function handleMarkAttendance(req, res) {
         isUpdate: true,
         status: recordStatus,
         message: recordStatus === 'Present'
-          ? `Updated: Attendance now verified as Present (in range). Single daily record preserved.`
+          ? `Updated: Attendance verified as Present inside ${matchedZoneLabel} (${gpsDistance}m). Single daily record preserved.`
           : `Duplicate check-in recorded at ${nowTime}. Only 1 record is kept for today.`,
         date: todayStr,
         timestamp: nowTime,
         faceDistance: Number(faceDistance.toFixed(3)),
         gpsDistance: Math.round(gpsDistance),
+        matchedZone: matchedZoneLabel,
+        allowedRadius,
       });
     } else {
       // First check-in today
@@ -1330,16 +1538,16 @@ function handleMarkAttendance(req, res) {
       db.prepare('UPDATE users SET streak = ? WHERE id = ?').run(dynamicStreak, student.id);
     }
 
-    // Student Confirmation: Both Case 1 (Inside) and Case 2 (Outside) show normal confirmation screen
-    // so the student does not know they were flagged or attempt to spoof their GPS.
     res.json({
       success: true,
       status: 'Attendance Submitted',
-      message: 'Attendance check-in submitted successfully.',
+      message: `Attendance check-in verified inside ${matchedZoneLabel} (${gpsDistance}m / max ${allowedRadius}m).`,
       date: todayStr,
       timestamp: nowTime,
       faceDistance: Number(faceDistance.toFixed(3)),
       gpsDistance: Math.round(gpsDistance),
+      matchedZone: matchedZoneLabel,
+      allowedRadius,
     });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
@@ -2103,22 +2311,21 @@ app.get('/api/settings', (req, res) => {
     for (const r of rows) {
       settings[r.key] = r.value;
     }
+    const geoPoints = parseGeoPointsFromSettings(settings);
+    const center = computeGeoCenter(geoPoints);
     const blocks = db.prepare('SELECT * FROM hostel_blocks').all();
     res.json({
       success: true,
       settings,
       windowStatus,
       blocks,
-      polygon: [
-        { id: 'q1', label: 'Corner Q1 (North-East)', lat: parseFloat(settings.geo_q1_lat || '15.774450196357801'), lng: parseFloat(settings.geo_q1_lng || '78.05467113649686') },
-        { id: 'q2', label: 'Corner Q2 (North-West)', lat: parseFloat(settings.geo_q2_lat || '15.774311503975998'), lng: parseFloat(settings.geo_q2_lng || '78.05457367411404') },
-        { id: 'q3', label: 'Corner Q3 (South-West)', lat: parseFloat(settings.geo_q3_lat || '15.774131902250424'), lng: parseFloat(settings.geo_q3_lng || '78.0547841514271') },
-        { id: 'q4', label: 'Corner Q4 (South-East)', lat: parseFloat(settings.geo_q4_lat || '15.774300528319552'), lng: parseFloat(settings.geo_q4_lng || '78.05484117730008') },
-      ],
+      geoPoints,
+      maxGeoPoints: MAX_GEO_POINTS,
+      polygon: geoPoints,
       center: {
-        lat: parseFloat(settings.geo_center_lat || '15.7742985'),
-        lng: parseFloat(settings.geo_center_lng || '78.0547175'),
-        radius_meters: parseFloat(settings.geo_radius_meters || '100.0'),
+        lat: center.lat,
+        lng: center.lng,
+        radius_meters: clampGeoRadius(settings.geo_radius_meters),
       }
     });
   } catch (err) {
@@ -2134,6 +2341,8 @@ app.post('/api/warden/settings', (req, res) => {
       frs_end_time,
       frs_window_override,
       geo_radius_meters,
+      geo_points,
+      geo_points_json,
       geo_q1_lat,
       geo_q1_lng,
       geo_q2_lat,
@@ -2146,24 +2355,94 @@ app.post('/api/warden/settings', (req, res) => {
       geo_center_lng,
     } = req.body;
 
+    if (geo_radius_meters !== undefined && geo_radius_meters !== null && geo_radius_meters !== '') {
+      const r = parseFloat(String(geo_radius_meters));
+      if (!Number.isFinite(r) || r < MIN_GEO_RADIUS || r > MAX_GEO_RADIUS) {
+        return res.status(400).json({
+          success: false,
+          error: `Default geofence radius must be between ${MIN_GEO_RADIUS}m and ${MAX_GEO_RADIUS}m.`,
+        });
+      }
+      setSetting('geo_radius_meters', String(Math.round(r)));
+    }
+
     if (frs_start_time) setSetting('frs_start_time', frs_start_time);
     if (frs_end_time) setSetting('frs_end_time', frs_end_time);
     if (frs_window_override) setSetting('frs_window_override', frs_window_override);
-    if (geo_radius_meters) setSetting('geo_radius_meters', String(geo_radius_meters));
 
-    if (geo_q1_lat) setSetting('geo_q1_lat', String(geo_q1_lat));
-    if (geo_q1_lng) setSetting('geo_q1_lng', String(geo_q1_lng));
-    if (geo_q2_lat) setSetting('geo_q2_lat', String(geo_q2_lat));
-    if (geo_q2_lng) setSetting('geo_q2_lng', String(geo_q2_lng));
-    if (geo_q3_lat) setSetting('geo_q3_lat', String(geo_q3_lat));
-    if (geo_q3_lng) setSetting('geo_q3_lng', String(geo_q3_lng));
-    if (geo_q4_lat) setSetting('geo_q4_lat', String(geo_q4_lat));
-    if (geo_q4_lng) setSetting('geo_q4_lng', String(geo_q4_lng));
-    if (geo_center_lat) setSetting('geo_center_lat', String(geo_center_lat));
-    if (geo_center_lng) setSetting('geo_center_lng', String(geo_center_lng));
+    if (geo_points !== undefined) {
+      const validation = validateGeoPointsInput(geo_points);
+      if (validation.error || !validation.points) {
+        return res.status(400).json({ success: false, error: validation.error || 'Invalid geo_points payload.' });
+      }
+      const cleanPoints = validation.points;
+      const center = computeGeoCenter(cleanPoints);
+      setSetting('geo_points_json', JSON.stringify(cleanPoints));
+      setSetting('geo_center_lat', String(center.lat));
+      setSetting('geo_center_lng', String(center.lng));
+      for (let i = 0; i < Math.min(4, cleanPoints.length); i++) {
+        setSetting(`geo_q${i + 1}_lat`, String(cleanPoints[i].lat));
+        setSetting(`geo_q${i + 1}_lng`, String(cleanPoints[i].lng));
+      }
+    } else if (typeof geo_points_json === 'string' && geo_points_json.trim()) {
+      let parsedJson;
+      try {
+        parsedJson = JSON.parse(geo_points_json);
+      } catch {
+        return res.status(400).json({ success: false, error: 'geo_points_json is invalid JSON.' });
+      }
+      const validation = validateGeoPointsInput(parsedJson);
+      if (validation.error || !validation.points) {
+        return res.status(400).json({ success: false, error: validation.error || 'Invalid geo_points_json payload.' });
+      }
+      const cleanPoints = validation.points;
+      const center = computeGeoCenter(cleanPoints);
+      setSetting('geo_points_json', JSON.stringify(cleanPoints));
+      setSetting('geo_center_lat', String(center.lat));
+      setSetting('geo_center_lng', String(center.lng));
+      for (let i = 0; i < Math.min(4, cleanPoints.length); i++) {
+        setSetting(`geo_q${i + 1}_lat`, String(cleanPoints[i].lat));
+        setSetting(`geo_q${i + 1}_lng`, String(cleanPoints[i].lng));
+      }
+    } else {
+      const qPairs = [
+        [1, geo_q1_lat, geo_q1_lng],
+        [2, geo_q2_lat, geo_q2_lng],
+        [3, geo_q3_lat, geo_q3_lng],
+        [4, geo_q4_lat, geo_q4_lng],
+      ];
+      for (const [qNum, qLat, qLng] of qPairs) {
+        if (qLat !== undefined && qLng !== undefined && qLat !== '' && qLng !== '') {
+          const lat = parseFloat(String(qLat));
+          const lng = parseFloat(String(qLng));
+          if (!isValidLatLng(lat, lng)) {
+            return res.status(400).json({ success: false, error: `Corner Q${qNum} has invalid coordinates.` });
+          }
+          if (looksLikeSwappedIndiaCoords(lat, lng)) {
+            return res.status(400).json({
+              success: false,
+              error: `Corner Q${qNum} appears to have Latitude and Longitude swapped.`,
+            });
+          }
+          setSetting(`geo_q${qNum}_lat`, String(lat));
+          setSetting(`geo_q${qNum}_lng`, String(lng));
+        }
+      }
+      if (geo_center_lat) setSetting('geo_center_lat', String(geo_center_lat));
+      if (geo_center_lng) setSetting('geo_center_lng', String(geo_center_lng));
+    }
 
-    // Sync hostel blocks to new perimeters
-    const rad = parseFloat(geo_radius_meters || '100.0');
+    const rows = db.prepare('SELECT key, value FROM hostel_settings').all();
+    const settings = {};
+    for (const r of rows) settings[r.key] = r.value;
+    const finalGeoPoints = parseGeoPointsFromSettings(settings);
+    const finalCenter = computeGeoCenter(finalGeoPoints);
+
+    // Sync hostel blocks to safe primary points
+    const rad = clampGeoRadius(settings.geo_radius_meters);
+    const p1 = finalGeoPoints[0] || DEFAULT_GEO_POINTS[0];
+    const p2 = finalGeoPoints[1] || p1;
+    const p3 = finalGeoPoints[2] || p1;
     const updateBlock = db.prepare(`
       INSERT INTO hostel_blocks (block_name, latitude, longitude, radius_meters)
       VALUES (?, ?, ?, ?)
@@ -2172,15 +2451,23 @@ app.post('/api/warden/settings', (req, res) => {
         longitude = excluded.longitude,
         radius_meters = excluded.radius_meters
     `);
-    updateBlock.run('Anapurna-A', parseFloat(geo_q1_lat || '15.774450'), parseFloat(geo_q1_lng || '78.054671'), rad);
-    updateBlock.run('Arundhathi-B', parseFloat(geo_q2_lat || '15.774311'), parseFloat(geo_q2_lng || '78.054573'), rad);
-    updateBlock.run('Anuradha-C', parseFloat(geo_q3_lat || '15.774132'), parseFloat(geo_q3_lng || '78.054784'), rad);
+    updateBlock.run('Anapurna-A', p1.lat, p1.lng, rad);
+    updateBlock.run('Arundhathi-B', p2.lat, p2.lng, rad);
+    updateBlock.run('Anuradha-C', p3.lat, p3.lng, rad);
 
     console.log('[WARDEN SETTINGS] Updated FRS timings and Geofencing perimeters.');
     const windowStatus = isFrsWindowOpen();
     res.json({
       success: true,
       message: 'FRS timings and GPS geofence updated successfully in database.',
+      settings,
+      geoPoints: finalGeoPoints,
+      maxGeoPoints: MAX_GEO_POINTS,
+      center: {
+        lat: finalCenter.lat,
+        lng: finalCenter.lng,
+        radius_meters: rad,
+      },
       windowStatus,
     });
   } catch (err) {

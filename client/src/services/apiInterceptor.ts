@@ -1,4 +1,17 @@
 import { executeTursoQuery, isStaticDeployment } from './tursoBridge';
+import {
+  MAX_GEO_POINTS,
+  MIN_GEO_RADIUS,
+  MAX_GEO_RADIUS,
+  clampGeoRadius,
+  parseGeoPointsFromSettings,
+  computeGeoCenter,
+  evaluateGeofence,
+  looksLikeSwappedIndiaCoords,
+  isValidLatLng,
+  sanitizeGeoPoint,
+  type GeoPoint,
+} from '../utils/geofence';
 
 export function initApiInterceptor() {
   if (typeof window === 'undefined') return;
@@ -40,13 +53,17 @@ export function initApiInterceptor() {
         rows.forEach((r) => {
           if (r.key) settings[r.key] = r.value;
         });
+        const geoPoints = parseGeoPointsFromSettings(settings);
+        const center = computeGeoCenter(geoPoints);
         return jsonResponse({
           success: true,
           settings,
+          geoPoints,
+          maxGeoPoints: MAX_GEO_POINTS,
           center: {
-            lat: parseFloat(settings.geo_center_lat || '15.7743'),
-            lng: parseFloat(settings.geo_center_lng || '78.0547'),
-            radius_meters: parseFloat(settings.geo_radius_meters || '100.0'),
+            lat: center.lat,
+            lng: center.lng,
+            radius_meters: clampGeoRadius(settings.geo_radius_meters),
           },
           windowStatus: computeBridgeWindowStatus(settings),
         });
@@ -54,38 +71,113 @@ export function initApiInterceptor() {
 
       // 1b. POST /api/warden/settings
       if (pathname === '/api/warden/settings' && method === 'POST') {
-        const allowedKeys = [
-          'frs_start_time',
-          'frs_end_time',
-          'frs_window_override',
-          'geo_radius_meters',
-          'geo_q1_lat',
-          'geo_q1_lng',
-          'geo_q2_lat',
-          'geo_q2_lng',
-          'geo_q3_lat',
-          'geo_q3_lng',
-          'geo_q4_lat',
-          'geo_q4_lng',
-          'geo_center_lat',
-          'geo_center_lng',
-        ];
-        for (const k of allowedKeys) {
-          if (body[k] !== undefined && body[k] !== null && body[k] !== '') {
-            await executeTursoQuery(
-              'INSERT OR REPLACE INTO hostel_settings (key, value) VALUES (?, ?)',
-              [k, String(body[k])]
-            );
+        const updates: Array<[string, string]> = [];
+
+        if (body.geo_radius_meters !== undefined && body.geo_radius_meters !== null && body.geo_radius_meters !== '') {
+          const r = parseFloat(String(body.geo_radius_meters));
+          if (!Number.isFinite(r) || r < MIN_GEO_RADIUS || r > MAX_GEO_RADIUS) {
+            return jsonResponse({
+              success: false,
+              error: `Default geofence radius must be between ${MIN_GEO_RADIUS}m and ${MAX_GEO_RADIUS}m.`,
+            }, 400);
+          }
+          updates.push(['geo_radius_meters', String(Math.round(r))]);
+        }
+
+        if (body.geo_points !== undefined) {
+          if (!Array.isArray(body.geo_points) || body.geo_points.length < 1) {
+            return jsonResponse({ success: false, error: 'At least 1 geofence coordinate is required.' }, 400);
+          }
+          if (body.geo_points.length > MAX_GEO_POINTS) {
+            return jsonResponse({
+              success: false,
+              error: `Maximum ${MAX_GEO_POINTS} geofence coordinates allowed.`,
+            }, 400);
+          }
+          const validatedPoints: GeoPoint[] = [];
+          for (let i = 0; i < body.geo_points.length; i++) {
+            const rawPt = body.geo_points[i];
+            const label = String(rawPt?.label ?? '').trim() || `Coordinate ${i + 1}`;
+            const lat = typeof rawPt?.lat === 'number' ? rawPt.lat : parseFloat(String(rawPt?.lat ?? ''));
+            const lng = typeof rawPt?.lng === 'number' ? rawPt.lng : parseFloat(String(rawPt?.lng ?? ''));
+            if (!isValidLatLng(lat, lng)) {
+              return jsonResponse({
+                success: false,
+                error: `Coordinate #${i + 1} (${label}) has invalid latitude or longitude.`,
+              }, 400);
+            }
+            if (looksLikeSwappedIndiaCoords(lat, lng)) {
+              return jsonResponse({
+                success: false,
+                error: `Coordinate #${i + 1} (${label}) appears to have Latitude and Longitude swapped.`,
+              }, 400);
+            }
+            const cleaned = sanitizeGeoPoint(rawPt, i);
+            if (!cleaned) {
+              return jsonResponse({ success: false, error: `Coordinate #${i + 1} (${label}) is invalid.` }, 400);
+            }
+            validatedPoints.push(cleaned);
+          }
+          const center = computeGeoCenter(validatedPoints);
+          updates.push(['geo_points_json', JSON.stringify(validatedPoints)]);
+          updates.push(['geo_center_lat', String(center.lat)]);
+          updates.push(['geo_center_lng', String(center.lng)]);
+          for (let i = 0; i < Math.min(4, validatedPoints.length); i++) {
+            updates.push([`geo_q${i + 1}_lat`, String(validatedPoints[i].lat)]);
+            updates.push([`geo_q${i + 1}_lng`, String(validatedPoints[i].lng)]);
+          }
+        } else {
+          const legacyKeys = [
+            'geo_q1_lat',
+            'geo_q1_lng',
+            'geo_q2_lat',
+            'geo_q2_lng',
+            'geo_q3_lat',
+            'geo_q3_lng',
+            'geo_q4_lat',
+            'geo_q4_lng',
+            'geo_center_lat',
+            'geo_center_lng',
+          ];
+          for (const k of legacyKeys) {
+            if (body[k] !== undefined && body[k] !== null && body[k] !== '') {
+              updates.push([k, String(body[k])]);
+            }
           }
         }
+
+        const timingKeys = ['frs_start_time', 'frs_end_time', 'frs_window_override'];
+        for (const k of timingKeys) {
+          if (body[k] !== undefined && body[k] !== null && body[k] !== '') {
+            updates.push([k, String(body[k])]);
+          }
+        }
+
+        for (const [k, v] of updates) {
+          await executeTursoQuery(
+            'INSERT OR REPLACE INTO hostel_settings (key, value) VALUES (?, ?)',
+            [k, v]
+          );
+        }
+
         const rows = await executeTursoQuery('SELECT key, value FROM hostel_settings');
         const settings: Record<string, string> = {};
         rows.forEach((r) => {
           if (r.key) settings[r.key] = r.value;
         });
+        const geoPoints = parseGeoPointsFromSettings(settings);
+        const center = computeGeoCenter(geoPoints);
         return jsonResponse({
           success: true,
           message: 'FRS timings and GPS geofence updated in Turso Cloud.',
+          settings,
+          geoPoints,
+          maxGeoPoints: MAX_GEO_POINTS,
+          center: {
+            lat: center.lat,
+            lng: center.lng,
+            radius_meters: clampGeoRadius(settings.geo_radius_meters),
+          },
           windowStatus: computeBridgeWindowStatus(settings),
         });
       }
@@ -332,37 +424,46 @@ export function initApiInterceptor() {
           return jsonResponse({ success: false, error: 'Student not found.' }, 404);
         }
 
-        const centerLat = 15.7743;
-        const centerLng = 78.0547;
-        const allowedRadius = 100.0;
-        let gpsDistance = 0;
-        if (typeof latitude === 'number' && typeof longitude === 'number' && !isNaN(latitude) && !isNaN(longitude)) {
-          const dLat = ((centerLat - latitude) * Math.PI) / 180;
-          const dLon = ((centerLng - longitude) * Math.PI) / 180;
-          const a =
-            Math.sin(dLat / 2) * Math.sin(dLat / 2) +
-            Math.cos((latitude * Math.PI) / 180) *
-            Math.cos((centerLat * Math.PI) / 180) *
-            Math.sin(dLon / 2) * Math.sin(dLon / 2);
-          const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-          gpsDistance = Math.round(6371000 * c);
-        } else {
+        if (
+          typeof latitude !== 'number' ||
+          typeof longitude !== 'number' ||
+          !isValidLatLng(latitude, longitude)
+        ) {
           return jsonResponse({
             success: false,
             error: 'GPS location coordinates are required. FRS attendance cannot be recorded without GPS verification.',
           }, 400);
         }
 
-        if (gpsDistance > allowedRadius) {
+        const settingRows = await executeTursoQuery('SELECT key, value FROM hostel_settings');
+        const settingsMap: Record<string, string> = {};
+        settingRows.forEach((r) => {
+          if (r.key) settingsMap[r.key] = r.value;
+        });
+
+        const geoPoints = parseGeoPointsFromSettings(settingsMap);
+        const defaultRadius = clampGeoRadius(settingsMap.geo_radius_meters);
+        const geoEval = evaluateGeofence(latitude, longitude, geoPoints, defaultRadius);
+        const gpsDistance = geoEval.distance;
+
+        if (!geoEval.allowed) {
           return jsonResponse({
             success: false,
             isGeofenceBreach: true,
             gpsDistance,
-            allowedRadius,
-            error: `Geofence Violation: You are ${gpsDistance}m away from GNBVG Hostel. FRS attendance rejected. Please go to the given coordinate area (15.7743° N, 78.0547° E) to scan your face.`,
-            targetCoordinates: { lat: centerLat, lng: centerLng },
+            allowedRadius: geoEval.allowedRadius,
+            nearestZone: geoEval.nearestPoint.label,
+            totalZones: geoEval.totalZones,
+            error: `Geofence Violation: You are ${gpsDistance}m away from ${geoEval.nearestPoint.label} (Allowed: ${geoEval.allowedRadius}m). FRS attendance rejected. Please go to the given coordinate area (${geoEval.nearestPoint.lat.toFixed(5)}° N, ${geoEval.nearestPoint.lng.toFixed(5)}° E) to scan your face.`,
+            targetCoordinates: {
+              lat: geoEval.nearestPoint.lat,
+              lng: geoEval.nearestPoint.lng,
+              label: geoEval.nearestPoint.label,
+            },
           }, 403);
         }
+
+        const matchedZoneLabel = geoEval.matchedPoint?.label || geoEval.nearestPoint.label;
 
         const existingRows = await executeTursoQuery(
           'SELECT * FROM attendance WHERE UPPER(roll_number) = ? AND date = ?',
@@ -378,21 +479,27 @@ export function initApiInterceptor() {
             message: `Attendance already verified for today at ${existingRows[0].timestamp}. Duplicate check-in absorbed (Strict 1 record per student per day).`,
             date: todayStr,
             timestamp: existingRows[0].timestamp,
+            gpsDistance,
+            matchedZone: matchedZoneLabel,
+            allowedRadius: geoEval.allowedRadius,
           });
         }
 
         const attId = `att-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`;
         await executeTursoQuery(
           'INSERT INTO attendance (id, student_id, roll_number, name, year, block, room_number, date, timestamp, latitude, longitude, face_distance, gps_distance, status, is_geofence_breach) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-          [attId, student.id, student.roll_number, student.name, student.year, student.block, student.room_number, todayStr, nowTime, latitude || 15.7743, longitude || 78.0547, 0.04, 12, 'Present', 0]
+          [attId, student.id, student.roll_number, student.name, student.year, student.block, student.room_number, todayStr, nowTime, latitude, longitude, 0.04, gpsDistance, 'Present', 0]
         );
 
         return jsonResponse({
           success: true,
           status: 'Attendance Submitted',
-          message: 'Attendance check-in submitted successfully to Turso Cloud.',
+          message: `Attendance check-in submitted inside ${matchedZoneLabel} (${gpsDistance}m / max ${geoEval.allowedRadius}m) to Turso Cloud.`,
           date: todayStr,
           timestamp: nowTime,
+          gpsDistance,
+          matchedZone: matchedZoneLabel,
+          allowedRadius: geoEval.allowedRadius,
         });
       }
 
