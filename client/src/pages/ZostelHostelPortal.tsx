@@ -340,7 +340,7 @@ export const ZostelHostelPortal: React.FC = () => {
   const [capturedPhotoPreview, setCapturedPhotoPreview] = useState<string | null>(null);
   const [capturedDescriptor, setCapturedDescriptor] = useState<number[] | null>(null);
   const [selectedStudentForIdCard, setSelectedStudentForIdCard] = useState<StudentUser | null>(null);
-  const [frsStep, setFrsStep] = useState<number>(0);
+  const [, setFrsStep] = useState<number>(0);
   const [isMarkingFRS, setIsMarkingFRS] = useState(false);
   const [dashboardTheme, setDashboardTheme] = useState<ThemePresetKey>(() => {
     try {
@@ -3614,55 +3614,6 @@ export const ZostelHostelPortal: React.FC = () => {
                       <p className="text-slate-500 text-xs sm:text-sm mt-1">
                         Verifies your facial match and confirms you are inside your assigned hostel block&apos;s {geoRadius}m GPS perimeter.
                       </p>
-
-                      {/* 4-Step Pipeline Pills */}
-                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 mt-5">
-                        {[
-                          {
-                            num: 1,
-                            label: 'Camera Ready',
-                            activeBox: 'bg-cyan-50 border-cyan-300 scale-105 shadow-xs',
-                            activeCircle: 'bg-cyan-500 text-white',
-                          },
-                          {
-                            num: 2,
-                            label: 'Face Matched',
-                            activeBox: 'bg-violet-50 border-violet-300 scale-105 shadow-xs',
-                            activeCircle: 'bg-violet-600 text-white',
-                          },
-                          {
-                            num: 3,
-                            label: 'GPS Verified',
-                            activeBox: 'bg-emerald-50 border-emerald-300 scale-105 shadow-xs',
-                            activeCircle: 'bg-emerald-600 text-white',
-                          },
-                          {
-                            num: 4,
-                            label: 'Recorded',
-                            activeBox: 'bg-amber-50 border-amber-300 scale-105 shadow-xs',
-                            activeCircle: 'bg-amber-500 text-slate-950',
-                          },
-                        ].map((pipe) => {
-                          const isDone = frsStep >= pipe.num;
-                          return (
-                            <div
-                              key={pipe.num}
-                              className={`p-3 rounded-2xl border text-center transition-all ${
-                                isDone ? pipe.activeBox : 'bg-slate-50 border-slate-200'
-                              }`}
-                            >
-                              <div
-                                className={`w-7 h-7 mx-auto rounded-full flex items-center justify-center text-xs font-extrabold mb-1 ${
-                                  isDone ? pipe.activeCircle : 'bg-slate-200 text-slate-600'
-                                }`}
-                              >
-                                {pipe.num}
-                              </div>
-                              <div className="text-[11px] font-bold text-slate-700">{pipe.label}</div>
-                            </div>
-                          );
-                        })}
-                      </div>
 
                       {/* Step 2 Live Biometric Viewfinder (Sci-Fi HUD) */}
                       <div className="relative mt-4 rounded-3xl overflow-hidden bg-slate-950 aspect-[16/9] flex items-center justify-center border-2 border-cyan-500/60 shadow-inner">
