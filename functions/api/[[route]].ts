@@ -604,7 +604,7 @@ export const onRequest: PagesFunction<Env> = async (context) => {
         return jsonResponse({ success: false, error: 'Mandatory face enrollment not found. Please enroll first.' }, 400);
       }
 
-      // Step C: Server-side Mathematical Face Tally (< 0.45 threshold)
+      // Step C: Server-side Mathematical Face Tally (< 0.55 threshold)
       let enrolledDescriptor: number[];
       try {
         enrolledDescriptor = JSON.parse(student.face_descriptor);
@@ -613,10 +613,10 @@ export const onRequest: PagesFunction<Env> = async (context) => {
       }
 
       const faceDistance = calculateEuclideanDistance(face_descriptor, enrolledDescriptor);
-      if (faceDistance >= 0.45) {
+      if (faceDistance >= 0.55) {
         return jsonResponse({
           success: false,
-          error: `Biometric verification failed: Euclidean difference (${faceDistance.toFixed(3)}) exceeds allowed threshold (0.45). Face does not match the enrolled student.`,
+          error: `Biometric verification failed: Euclidean difference (${faceDistance.toFixed(3)}) exceeds allowed threshold (0.55). Face does not match the enrolled student.`,
           faceDistance: Number(faceDistance.toFixed(3)),
         }, 403);
       }

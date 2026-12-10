@@ -1189,13 +1189,13 @@ function handleMarkAttendance(req, res) {
     }
 
     const faceDistance = calculateEuclideanDistance(face_descriptor, enrolledDescriptor);
-    console.log(`[BIOMETRIC FACE TALLY] ${student.roll_number} (${student.name}): Face distance = ${faceDistance.toFixed(4)} (Threshold: < 0.45)`);
+    console.log(`[BIOMETRIC FACE TALLY] ${student.roll_number} (${student.name}): Face distance = ${faceDistance.toFixed(4)} (Threshold: < 0.55)`);
 
-    // Strict face tally check: Must match within threshold (< 0.45)
-    if (faceDistance >= 0.45) {
+    // Strict face tally check: Must match within threshold (< 0.55)
+    if (faceDistance >= 0.55) {
       return res.status(403).json({
         success: false,
-        error: `Biometric verification failed: Euclidean face distance (${faceDistance.toFixed(3)}) exceeds allowed threshold of 0.45. Face does not match the enrolled resident.`,
+        error: `Biometric verification failed: Euclidean face distance (${faceDistance.toFixed(3)}) exceeds allowed threshold of 0.55. Face does not match the enrolled resident.`,
         faceDistance: Number(faceDistance.toFixed(3)),
       });
     }
