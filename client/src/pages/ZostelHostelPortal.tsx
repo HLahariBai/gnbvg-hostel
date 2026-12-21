@@ -400,8 +400,20 @@ export const ZostelHostelPortal: React.FC = () => {
   const attendanceVideoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
 
-  // Toast Notification
+  // Toast Notification & Cloud Database Status Alert
   const [toast, setToast] = useState<{ title: string; message: string; type: 'success' | 'error' | 'warning' } | null>(null);
+  const [dbServiceAlert, setDbServiceAlert] = useState<string | null>(null);
+
+  const checkQuotaBlockedResponse = (res: Response, data: any): boolean => {
+    if (res.status === 503 || data?.isQuotaBlocked || data?.code === 'DB_QUOTA_BLOCKED') {
+      setDbServiceAlert(
+        data?.error ||
+          'Cloud database reads are temporarily paused (Turso monthly read quota reached). Your student data is completely safe — please upgrade or wait for quota reset at app.turso.tech.'
+      );
+      return true;
+    }
+    return false;
+  };
 
   const showToast = (title: string, message: string, type: 'success' | 'error' | 'warning' = 'success') => {
     setToast({ title, message, type });
@@ -418,8 +430,9 @@ export const ZostelHostelPortal: React.FC = () => {
     if (!key || (!isStudentFaceEnrolled(student) && !student.has_photo)) return null;
     try {
       const res = await fetch(`/api/student/photo?roll_number=${encodeURIComponent(key)}`, { cache: 'no-store' });
+      const data = await res.json().catch(() => null);
+      if (checkQuotaBlockedResponse(res, data)) return null;
       if (!res.ok) return null;
-      const data = await res.json();
       if (data?.success && data.face_photo) {
         setStudentPhotoCache((prev) => ({ ...prev, [key]: data.face_photo }));
         return data.face_photo;
@@ -430,17 +443,24 @@ export const ZostelHostelPortal: React.FC = () => {
     return null;
   };
 
-  // Fetch live stats on mount, filter change, 20s polling & manual sync
+  // Fetch live stats ONLY when Warden is signed in (prevents unnecessary DB reads for students)
   const fetchWardenDashboard = async (showFeedback = false) => {
     setIsSyncingDashboard(true);
     try {
       const res = await fetch(
-        `/api/warden/dashboard?date=${wardenDate}&year=${wardenYearFilter}&block=${wardenBlockFilter}&_t=${Date.now()}`,
+        `/api/warden/dashboard?date=${wardenDate}&_t=${Date.now()}`,
         { cache: 'no-store' }
       );
+      const data = await res.json().catch(() => null);
+      if (checkQuotaBlockedResponse(res, data)) {
+        if (showFeedback) {
+          showToast('Database Paused', 'Turso monthly read quota reached. Student data is safe.', 'error');
+        }
+        return;
+      }
       if (res.ok) {
-        const data = await res.json();
         if (data && data.success) {
+          setDbServiceAlert(null);
           let enrolledNow = 0;
           if (data.allStudents && data.allStudents.length > 0) {
             const normalizedStudents: StudentUser[] = data.allStudents.map((s: any) => {
@@ -524,9 +544,13 @@ export const ZostelHostelPortal: React.FC = () => {
     try {
       const idToQuery = rollNumber || studentId;
       const res = await fetch(`/api/student/my-attendance?student_id=${encodeURIComponent(idToQuery)}&roll_number=${encodeURIComponent(idToQuery)}`);
+      const data = await res.json().catch(() => null);
+      if (checkQuotaBlockedResponse(res, data)) {
+        return;
+      }
       if (res.ok) {
-        const data = await res.json();
         if (data && data.success) {
+          setDbServiceAlert(null);
           if (Array.isArray(data.records)) {
             setMyAttendanceLogs(data.records);
           }
@@ -705,15 +729,63 @@ export const ZostelHostelPortal: React.FC = () => {
     }
   };
 
-  useEffect(() => {
-    fetchWardenDashboard(false);
-    if (activePortal === 'warden' && isWardenAuthenticated) {
-      const interval = setInterval(() => {
-        fetchWardenDashboard(false);
-      }, 20000);
-      return () => clearInterval(interval);
+  const fetchSettings = async (showFeedback = false) => {
+    try {
+      const res = await fetch('/api/settings', { cache: 'no-store' });
+      const data = await res.json().catch(() => null);
+      if (checkQuotaBlockedResponse(res, data)) {
+        if (showFeedback) {
+          showToast('Database Paused', 'Turso monthly read quota reached. Student data is safe.', 'error');
+        }
+        return false;
+      }
+      if (res.ok && data && data.success && data.settings) {
+        setDbServiceAlert(null);
+        if (data.settings.frs_start_time) setFrsStartTime(data.settings.frs_start_time);
+        if (data.settings.frs_end_time) setFrsEndTime(data.settings.frs_end_time);
+        if (data.settings.frs_window_override) setFrsWindowOverride(data.settings.frs_window_override as any);
+        if (data.settings.geo_radius_meters) {
+          const parsedRadius = parseFloat(data.settings.geo_radius_meters);
+          if (Number.isFinite(parsedRadius)) setGeoRadius(Math.round(parsedRadius));
+        }
+        const loadedPoints = parseGeoPointsFromSettings(data.settings, data.geoPoints);
+        setGeoPoints(loadedPoints);
+        setGeoDrafts(
+          loadedPoints.map((p) => ({
+            id: p.id,
+            label: p.label,
+            latText: String(p.lat),
+            lngText: String(p.lng),
+            radiusText: p.radius !== undefined ? String(p.radius) : '',
+          }))
+        );
+        setGeoCenter(computeGeoCenter(loadedPoints));
+        if (data.windowStatus) {
+          setWindowStatus(data.windowStatus);
+        }
+        if (showFeedback) {
+          showToast('Database Connected ✓', 'Cloud database is online and responsive.');
+        }
+        return true;
+      }
+    } catch (err) {
+      console.warn('Could not fetch settings:', err);
+      if (showFeedback) {
+        showToast('Network Error', 'Could not reach cloud server right now.', 'error');
+      }
     }
-  }, [wardenDate, wardenYearFilter, wardenBlockFilter, isWardenAuthenticated, activePortal]);
+    return false;
+  };
+
+  useEffect(() => {
+    if (activePortal !== 'warden' || !isWardenAuthenticated) return;
+    fetchWardenDashboard(false);
+    const interval = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      fetchWardenDashboard(false);
+    }, 60000);
+    return () => clearInterval(interval);
+  }, [wardenDate, isWardenAuthenticated, activePortal]);
 
   useEffect(() => {
     if (showSmartIdModal) {
@@ -750,39 +822,7 @@ export const ZostelHostelPortal: React.FC = () => {
       }
     }
 
-    const fetchSettings = async () => {
-      try {
-        const res = await fetch('/api/settings');
-        const data = await res.json();
-        if (data.success && data.settings) {
-          if (data.settings.frs_start_time) setFrsStartTime(data.settings.frs_start_time);
-          if (data.settings.frs_end_time) setFrsEndTime(data.settings.frs_end_time);
-          if (data.settings.frs_window_override) setFrsWindowOverride(data.settings.frs_window_override as any);
-          if (data.settings.geo_radius_meters) {
-            const parsedRadius = parseFloat(data.settings.geo_radius_meters);
-            if (Number.isFinite(parsedRadius)) setGeoRadius(Math.round(parsedRadius));
-          }
-          const loadedPoints = parseGeoPointsFromSettings(data.settings, data.geoPoints);
-          setGeoPoints(loadedPoints);
-          setGeoDrafts(
-            loadedPoints.map((p) => ({
-              id: p.id,
-              label: p.label,
-              latText: String(p.lat),
-              lngText: String(p.lng),
-              radiusText: p.radius !== undefined ? String(p.radius) : '',
-            }))
-          );
-          setGeoCenter(computeGeoCenter(loadedPoints));
-          if (data.windowStatus) {
-            setWindowStatus(data.windowStatus);
-          }
-        }
-      } catch (err) {
-        console.warn('Could not fetch settings:', err);
-      }
-    };
-    fetchSettings();
+    fetchSettings(false);
   }, []);
 
   // Load AI model weights from Global Edge CDN (0 server bandwidth consumed) with local fallback
@@ -952,8 +992,17 @@ export const ZostelHostelPortal: React.FC = () => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email: query, password: loginPassword }),
       });
-      const data = await res.json();
-      if (res.ok && data.success && data.user) {
+      const data = await res.json().catch(() => null);
+      if (checkQuotaBlockedResponse(res, data)) {
+        showToast(
+          'Database Temporarily Paused',
+          'Turso monthly read quota reached. Your student account and data are safe — please retry once unblocked.',
+          'error'
+        );
+        return;
+      }
+      if (res.ok && data && data.success && data.user) {
+        setDbServiceAlert(null);
         const s: StudentUser = {
           id: data.user.roll_number || data.user.id,
           roll_number: data.user.roll_number || data.user.id,
@@ -1313,8 +1362,10 @@ export const ZostelHostelPortal: React.FC = () => {
         setCapturedPhotoPreview(null);
         setCapturedDescriptor(null);
         showToast('Smart ID Card and FRS are successfully enrolled! ✓', data.message || 'Face template & photo securely saved in database.');
-        // Refresh warden dashboard immediately so warden sees enrolled status
-        fetchWardenDashboard(false);
+        // Only refresh full warden dashboard when a Warden is actively viewing it
+        if (isWardenAuthenticated && activePortal === 'warden') {
+          fetchWardenDashboard(false);
+        }
       } else {
         showToast('Enrollment Failed', data.error || 'Could not save face template in database.', 'error');
       }
@@ -1537,9 +1588,11 @@ export const ZostelHostelPortal: React.FC = () => {
           showToast('Attendance Recorded! ✓', data.message || `${currentStudent.name} marked Present.`);
         }
 
-        // Live refresh student attendance logs & warden dashboard
+        // Live refresh student personal attendance logs (skip full warden scan for students)
         fetchMyAttendance(currentStudent.id, currentStudent.roll_number);
-        fetchWardenDashboard();
+        if (isWardenAuthenticated && activePortal === 'warden') {
+          fetchWardenDashboard();
+        }
       } else {
         setFrsStep(0);
         if (data.isGeofenceBreach) {
@@ -2910,6 +2963,40 @@ export const ZostelHostelPortal: React.FC = () => {
           </div>
         </div>
       </header>
+
+      {/* CLOUD DATABASE QUOTA / PAUSE ALERT BANNER */}
+      {dbServiceAlert && (
+        <div className="bg-amber-50 border-b-2 border-amber-400 px-4 py-3.5 shadow-sm">
+          <div className="max-w-7xl mx-auto flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-start gap-3">
+              <div className="w-9 h-9 rounded-xl bg-amber-100 border border-amber-300 text-amber-700 flex items-center justify-center shrink-0 mt-0.5">
+                <AlertTriangle className="w-5 h-5" />
+              </div>
+              <div>
+                <div className="text-xs sm:text-sm font-display font-extrabold text-amber-950">
+                  Cloud Database Temporarily Paused — All Student Data Is Safe
+                </div>
+                <div className="text-[11px] sm:text-xs text-amber-900 mt-0.5">
+                  {dbServiceAlert}
+                </div>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={async () => {
+                const ok = await fetchSettings(true);
+                if (ok && isWardenAuthenticated && activePortal === 'warden') {
+                  await fetchWardenDashboard(true);
+                }
+              }}
+              className="px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-extrabold transition flex items-center justify-center gap-1.5 shrink-0 shadow-sm"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>Retry Connection</span>
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* 3. VIBRANT AURORA HERO BANNER WITH REAL CAMPUS PHOTOS */}
       <section className="relative overflow-hidden aurora-hero-bg border-b border-orange-100">

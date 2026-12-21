@@ -155,6 +155,12 @@ function initDatabase() {
       created_at TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_email_otps ON email_otps(email, purpose);
+    CREATE INDEX IF NOT EXISTS idx_attendance_date ON attendance(date);
+    CREATE INDEX IF NOT EXISTS idx_attendance_roll_date ON attendance(roll_number, date);
+    CREATE INDEX IF NOT EXISTS idx_attendance_student_date ON attendance(student_id, date);
+    CREATE INDEX IF NOT EXISTS idx_outpasses_roll_status ON outpasses(roll_number, status, from_date, to_date);
+    CREATE INDEX IF NOT EXISTS idx_outpasses_status_dates ON outpasses(status, from_date, to_date);
+    CREATE INDEX IF NOT EXISTS idx_users_role ON users(role);
   `);
 
   // Safe table migrations

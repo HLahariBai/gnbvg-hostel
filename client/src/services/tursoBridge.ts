@@ -35,7 +35,22 @@ export async function executeTursoQuery(sql: string, args: any[] = []): Promise<
   }
 
   const data = await res.json();
-  const execResult = data.results?.[0]?.response?.result;
+  const firstResult = data.results?.[0];
+  if (firstResult?.type === 'error') {
+    const errCode = String(firstResult?.error?.code || '');
+    const errMsg = String(firstResult?.error?.message || 'Turso SQL error');
+    if (errCode === 'BLOCKED' || /blocked|upgrade your plan|reads are blocked/i.test(errMsg)) {
+      const err: any = new Error(
+        'Cloud database reads are temporarily paused (Turso monthly read quota reached). Your student data is completely safe — please upgrade or wait for quota reset at app.turso.tech.'
+      );
+      err.code = 'DB_QUOTA_BLOCKED';
+      err.status = 503;
+      throw err;
+    }
+    throw new Error(`Turso SQL Error: ${errMsg}`);
+  }
+
+  const execResult = firstResult?.response?.result;
   if (!execResult) return [];
 
   const cols = execResult.cols?.map((c: any) => c.name) || [];

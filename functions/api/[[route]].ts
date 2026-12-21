@@ -48,6 +48,18 @@ function getTursoEndpoint(env: Env): { pipelineUrl: string; token: string } {
   return { pipelineUrl: `${clean}/v2/pipeline`, token };
 }
 
+class TursoQuotaError extends Error {
+  status = 503;
+  code = 'DB_QUOTA_BLOCKED';
+  constructor(message: string) {
+    super(message);
+    this.name = 'TursoQuotaError';
+  }
+}
+
+let settingsCache: { data: Record<string, string>; fetchedAt: number } | null = null;
+const SETTINGS_CACHE_TTL_MS = 30000;
+
 async function tursoBatch(env: Env, queries: { sql: string; args?: any[] }[]): Promise<any[][]> {
   const { pipelineUrl, token } = getTursoEndpoint(env);
   const requests: any[] = queries.map((q) => ({
@@ -66,13 +78,30 @@ async function tursoBatch(env: Env, queries: { sql: string; args?: any[] }[]): P
   });
 
   if (!res.ok) {
-    throw new Error(`Turso Error (${res.status}): ${await res.text()}`);
+    const errText = await res.text();
+    if (/blocked|upgrade your plan|reads are blocked/i.test(errText)) {
+      throw new TursoQuotaError(
+        'Cloud database reads are temporarily paused (Turso monthly read quota reached). Your student data is completely safe — please upgrade or wait for quota reset at app.turso.tech.'
+      );
+    }
+    throw new Error(`Turso Error (${res.status}): ${errText}`);
   }
 
   const data: any = await res.json();
   const out: any[][] = [];
   for (let i = 0; i < queries.length; i++) {
-    out.push(mapTursoResult(data.results?.[i]?.response?.result));
+    const item = data.results?.[i];
+    if (item?.type === 'error') {
+      const errCode = String(item?.error?.code || '');
+      const errMsg = String(item?.error?.message || 'Turso SQL error');
+      if (errCode === 'BLOCKED' || /blocked|upgrade your plan|reads are blocked/i.test(errMsg)) {
+        throw new TursoQuotaError(
+          'Cloud database reads are temporarily paused (Turso monthly read quota reached). Your student data is completely safe — please upgrade or wait for quota reset at app.turso.tech.'
+        );
+      }
+      throw new Error(`Turso SQL Error: ${errMsg}`);
+    }
+    out.push(mapTursoResult(item?.response?.result));
   }
   return out;
 }
@@ -80,6 +109,38 @@ async function tursoBatch(env: Env, queries: { sql: string; args?: any[] }[]): P
 async function tursoQuery(env: Env, sql: string, args: any[] = []): Promise<any[]> {
   const results = await tursoBatch(env, [{ sql, args }]);
   return results[0] || [];
+}
+
+async function getCachedSettings(env: Env, forceRefresh = false): Promise<Record<string, string>> {
+  if (!forceRefresh && settingsCache && Date.now() - settingsCache.fetchedAt < SETTINGS_CACHE_TTL_MS) {
+    return settingsCache.data;
+  }
+  const rows = await tursoQuery(env, 'SELECT key, value FROM hostel_settings');
+  const settings: Record<string, string> = {};
+  rows.forEach((r) => {
+    if (r.key) settings[r.key] = r.value;
+  });
+  if (rows.length > 0) {
+    settingsCache = { data: settings, fetchedAt: Date.now() };
+  }
+  return settings;
+}
+
+async function findUserByIdentifier(env: Env, identifier: string): Promise<any | null> {
+  const raw = String(identifier || '').trim();
+  if (!raw) return null;
+  if (raw.includes('@')) {
+    const lower = raw.toLowerCase();
+    const exact = await tursoQuery(env, 'SELECT * FROM users WHERE email = ? LIMIT 1', [lower]);
+    if (exact.length > 0) return exact[0];
+    const fallback = await tursoQuery(env, 'SELECT * FROM users WHERE LOWER(email) = ? LIMIT 1', [lower]);
+    return fallback[0] || null;
+  }
+  const upper = raw.toUpperCase();
+  const exact = await tursoQuery(env, 'SELECT * FROM users WHERE roll_number = ? LIMIT 1', [upper]);
+  if (exact.length > 0) return exact[0];
+  const fallback = await tursoQuery(env, 'SELECT * FROM users WHERE UPPER(roll_number) = ? LIMIT 1', [upper]);
+  return fallback[0] || null;
 }
 
 // -------------------------------------------------------------
@@ -493,11 +554,7 @@ export const onRequest: PagesFunction<Env> = async (context) => {
 
     // 1. GET /api/settings
     if (pathname === '/api/settings') {
-      const rows = await tursoQuery(env, 'SELECT key, value FROM hostel_settings');
-      const settings: Record<string, string> = {};
-      rows.forEach((r) => {
-        if (r.key) settings[r.key] = r.value;
-      });
+      const settings = await getCachedSettings(env);
 
       const geoPoints = parseGeoPoints(settings);
       const center = computeGeoCenter(geoPoints);
@@ -620,6 +677,9 @@ export const onRequest: PagesFunction<Env> = async (context) => {
       rows.forEach((r) => {
         if (r.key) settings[r.key] = r.value;
       });
+      if (rows.length > 0) {
+        settingsCache = { data: settings, fetchedAt: Date.now() };
+      }
       const geoPoints = parseGeoPoints(settings);
       const center = computeGeoCenter(geoPoints);
 
@@ -640,19 +700,14 @@ export const onRequest: PagesFunction<Env> = async (context) => {
 
     // 1c. GET /api/auth/verify-student
     if (pathname === '/api/auth/verify-student') {
-      const roll = (url.searchParams.get('roll_number') || '').trim().toUpperCase();
+      const roll = (url.searchParams.get('roll_number') || '').trim();
       if (!roll) {
         return jsonResponse({ success: false, error: 'Roll number is required.' }, 400);
       }
-      const rows = await tursoQuery(
-        env,
-        'SELECT * FROM users WHERE UPPER(roll_number) = ? OR LOWER(email) = LOWER(?) LIMIT 1',
-        [roll, roll]
-      );
-      if (rows.length === 0) {
+      const st = await findUserByIdentifier(env, roll);
+      if (!st) {
         return jsonResponse({ success: false, eligible: false, error: 'Roll number not found in roster.' }, 404);
       }
-      const st = rows[0];
       const isEnrolled = Number(st.face_enrolled) === 1 || Boolean(st.face_photo) || Boolean(st.face_descriptor);
       return jsonResponse({
         success: true,
@@ -674,17 +729,12 @@ export const onRequest: PagesFunction<Env> = async (context) => {
 
     // 1d. POST /api/auth/send-registration-otp
     if (pathname === '/api/auth/send-registration-otp' && method === 'POST') {
-      const qRoll = String(body.roll_number || '').trim().toUpperCase();
+      const qRoll = String(body.roll_number || '').trim();
       const qEmail = String(body.email || '').trim().toLowerCase();
-      const rows = await tursoQuery(
-        env,
-        'SELECT * FROM users WHERE UPPER(roll_number) = ? OR LOWER(email) = LOWER(?) LIMIT 1',
-        [qRoll || qEmail, qEmail || qRoll]
-      );
-      if (rows.length === 0) {
+      const st = await findUserByIdentifier(env, qRoll || qEmail) || (qEmail ? await findUserByIdentifier(env, qEmail) : null);
+      if (!st) {
         return jsonResponse({ success: false, error: 'Roll number not found in approved hostel admission roster.' }, 404);
       }
-      const st = rows[0];
       if (Number(st.is_activated) === 1) {
         return jsonResponse({ success: false, error: `Account for ${st.roll_number} is already activated. Please sign in.` }, 409);
       }
@@ -719,14 +769,9 @@ export const onRequest: PagesFunction<Env> = async (context) => {
         return jsonResponse({ success: false, error: 'Official college email must end with @gprec.ac.in' }, 400);
       }
 
-      const existingRows = await tursoQuery(
-        env,
-        'SELECT * FROM users WHERE UPPER(roll_number) = ? OR LOWER(email) = LOWER(?) LIMIT 1',
-        [roll || email, email]
-      );
+      const existing = (roll ? await findUserByIdentifier(env, roll) : null) || await findUserByIdentifier(env, email);
       let user: any;
-      if (existingRows.length > 0) {
-        const existing = existingRows[0];
+      if (existing) {
         if (Number(existing.is_activated) === 1) {
           return jsonResponse({ success: false, error: `Account for ${existing.roll_number} is already registered. Please log in.` }, 409);
         }
@@ -773,18 +818,13 @@ export const onRequest: PagesFunction<Env> = async (context) => {
       }, 201);
     }
 
-    // 2. POST /api/auth/login (Student Authentication)
+    // 2. POST /api/auth/login (Student Authentication - Indexed Lookup)
     if (pathname === '/api/auth/login' && method === 'POST') {
       const query = (body.email || body.roll_number || '').trim();
-      const rows = await tursoQuery(
-        env,
-        'SELECT * FROM users WHERE LOWER(email) = LOWER(?) OR UPPER(roll_number) = UPPER(?)',
-        [query, query]
-      );
-      if (rows.length === 0) {
+      const student = await findUserByIdentifier(env, query);
+      if (!student) {
         return jsonResponse({ success: false, error: 'Student record not found in approved hostel roster.' }, 404);
       }
-      const student = rows[0];
       const isEnrolled = Number(student.face_enrolled) === 1 || Boolean(student.face_photo) || Boolean(student.face_descriptor);
       return jsonResponse({
         success: true,
@@ -817,20 +857,21 @@ export const onRequest: PagesFunction<Env> = async (context) => {
       return jsonResponse({ success: false, error: 'Invalid warden credentials.' }, 401);
     }
 
-    // 4. GET /api/student/my-attendance (Student Personal Register)
+    // 4. GET /api/student/my-attendance (Student Personal Register - Single Indexed Batch)
     if (pathname === '/api/student/my-attendance') {
       const roll = (url.searchParams.get('roll_number') || url.searchParams.get('student_id') || '').trim();
-      const records = await tursoQuery(
-        env,
-        'SELECT * FROM attendance WHERE UPPER(roll_number) = UPPER(?) OR student_id = ? ORDER BY date DESC, timestamp DESC LIMIT 90',
-        [roll, roll]
-      );
+      const rollUpper = roll.toUpperCase();
+      const [records, leaves] = await tursoBatch(env, [
+        {
+          sql: 'SELECT * FROM attendance WHERE roll_number = ? ORDER BY date DESC, timestamp DESC LIMIT 90',
+          args: [rollUpper],
+        },
+        {
+          sql: "SELECT * FROM outpasses WHERE roll_number = ? AND status = 'Approved' AND from_date <= ? AND to_date >= ? LIMIT 5",
+          args: [rollUpper, todayStr, todayStr],
+        },
+      ]);
       const todayRecord = records.find((r) => r.date === todayStr);
-      const leaves = await tursoQuery(
-        env,
-        "SELECT * FROM outpasses WHERE (UPPER(roll_number) = UPPER(?) OR student_id = ?) AND status = 'Approved' AND from_date <= ? AND to_date >= ?",
-        [roll, roll, todayStr, todayStr]
-      );
       const activeLeave = leaves[0] || null;
 
       return jsonResponse({
@@ -885,20 +926,29 @@ export const onRequest: PagesFunction<Env> = async (context) => {
         ? client_timestamp.trim()
         : freshIST.timeStr;
 
-      // Step A: Fetch student profile & live geofence settings in a single Turso batch
-      const [userRows, settingRows] = await tursoBatch(env, [
-        { sql: 'SELECT * FROM users WHERE UPPER(roll_number) = ?', args: [targetRoll] },
-        { sql: 'SELECT key, value FROM hostel_settings' },
-      ]);
-      const student = userRows[0];
+      // Step A: Fetch student profile (indexed) & cached geofence settings
+      let student: any = null;
+      let settingsMap: Record<string, string> = {};
+      if (settingsCache && Date.now() - settingsCache.fetchedAt < SETTINGS_CACHE_TTL_MS) {
+        settingsMap = settingsCache.data;
+        const userRows = await tursoQuery(env, 'SELECT * FROM users WHERE roll_number = ? LIMIT 1', [targetRoll]);
+        student = userRows[0] || (await findUserByIdentifier(env, targetRoll));
+      } else {
+        const [userRows, settingRows] = await tursoBatch(env, [
+          { sql: 'SELECT * FROM users WHERE roll_number = ? LIMIT 1', args: [targetRoll] },
+          { sql: 'SELECT key, value FROM hostel_settings' },
+        ]);
+        student = userRows[0] || (await findUserByIdentifier(env, targetRoll));
+        settingRows.forEach((r) => {
+          if (r.key) settingsMap[r.key] = r.value;
+        });
+        if (settingRows.length > 0) {
+          settingsCache = { data: settingsMap, fetchedAt: Date.now() };
+        }
+      }
       if (!student) {
         return jsonResponse({ success: false, error: 'Student record not found in roster.' }, 404);
       }
-
-      const settingsMap: Record<string, string> = {};
-      settingRows.forEach((r) => {
-        if (r.key) settingsMap[r.key] = r.value;
-      });
 
       // Step B: Server-side check: must have enrolled face
       const isEnrolled = Number(student.face_enrolled) === 1 || Boolean(student.face_photo) || Boolean(student.face_descriptor);
@@ -961,11 +1011,11 @@ export const onRequest: PagesFunction<Env> = async (context) => {
 
       const recordStatus = 'Present';
 
-      // Step E: Strict Duplicate Check: If already marked today, retain single record
+      // Step E: Strict Duplicate Check (Indexed lookup): If already marked today, retain single record
       const existingRows = await tursoQuery(
         env,
-        'SELECT * FROM attendance WHERE UPPER(roll_number) = ? AND date = ?',
-        [targetRoll, recordDate]
+        'SELECT * FROM attendance WHERE roll_number = ? AND date = ? LIMIT 1',
+        [student.roll_number || targetRoll, recordDate]
       );
 
       if (existingRows.length > 0) {
@@ -1182,11 +1232,18 @@ export const onRequest: PagesFunction<Env> = async (context) => {
         return jsonResponse({ success: false, error: 'roll_number or student_id is required.' }, 400);
       }
 
-      const found = await tursoQuery(
+      const foundExact = await tursoQuery(
         env,
-        "SELECT id, roll_number, name FROM users WHERE role = 'student' AND (UPPER(roll_number) = ? OR id = ?) LIMIT 1",
-        [roll, sId]
+        "SELECT id, roll_number, name FROM users WHERE roll_number = ? AND role = 'student' LIMIT 1",
+        [roll]
       );
+      const found = foundExact.length > 0
+        ? foundExact
+        : await tursoQuery(
+            env,
+            "SELECT id, roll_number, name FROM users WHERE id = ? AND role = 'student' LIMIT 1",
+            [sId]
+          );
       if (found.length === 0) {
         return jsonResponse({ success: false, error: 'Student not found in hostel roster.' }, 404);
       }
@@ -1197,9 +1254,9 @@ export const onRequest: PagesFunction<Env> = async (context) => {
 
       await tursoBatch(env, [
         { sql: "DELETE FROM users WHERE id = ? AND role = 'student'", args: [stId] },
-        { sql: 'DELETE FROM attendance WHERE student_id = ? OR UPPER(roll_number) = ?', args: [stId, stRoll] },
-        { sql: 'DELETE FROM outpasses WHERE student_id = ? OR UPPER(roll_number) = ?', args: [stId, stRoll] },
-        { sql: 'DELETE FROM maintenance_tickets WHERE student_id = ? OR UPPER(roll_number) = ?', args: [stId, stRoll] },
+        { sql: 'DELETE FROM attendance WHERE student_id = ? OR roll_number = ?', args: [stId, stRoll] },
+        { sql: 'DELETE FROM outpasses WHERE student_id = ? OR roll_number = ?', args: [stId, stRoll] },
+        { sql: 'DELETE FROM maintenance_tickets WHERE student_id = ? OR roll_number = ?', args: [stId, stRoll] },
       ]);
 
       return jsonResponse({
@@ -1233,14 +1290,14 @@ export const onRequest: PagesFunction<Env> = async (context) => {
 
     // 11b. POST /api/student/dinner-rsvp
     if (pathname === '/api/student/dinner-rsvp' && method === 'POST') {
-      const roll = String(body.roll_number || '').trim();
+      const roll = String(body.roll_number || '').trim().toUpperCase();
       const sId = String(body.student_id || '').trim();
       const val = body.dinner_rsvp ? 1 : 0;
-      await tursoQuery(
-        env,
-        'UPDATE users SET dinner_rsvp = ? WHERE UPPER(roll_number) = UPPER(?) OR id = ?',
-        [val, roll, sId]
-      );
+      if (roll) {
+        await tursoQuery(env, 'UPDATE users SET dinner_rsvp = ? WHERE roll_number = ?', [val, roll]);
+      } else if (sId) {
+        await tursoQuery(env, 'UPDATE users SET dinner_rsvp = ? WHERE id = ?', [val, sId]);
+      }
       return jsonResponse({
         success: true,
         message: `Dinner RSVP updated: ${val ? 'Dining in mess' : 'Skipping dinner'}.`,
@@ -1248,17 +1305,25 @@ export const onRequest: PagesFunction<Env> = async (context) => {
       });
     }
 
-    // 11c. GET /api/student/photo (Lazy Portrait Lookup for Smart ID Card)
+    // 11c. GET /api/student/photo (Lazy Indexed Portrait Lookup for Smart ID Card)
     if (pathname === '/api/student/photo') {
       const roll = (url.searchParams.get('roll_number') || url.searchParams.get('student_id') || '').trim();
       if (!roll) {
         return jsonResponse({ success: false, error: 'roll_number is required.' }, 400);
       }
-      const rows = await tursoQuery(
+      const rollUpper = roll.toUpperCase();
+      const exact = await tursoQuery(
         env,
-        'SELECT roll_number, face_photo, face_enrolled_at FROM users WHERE UPPER(roll_number) = UPPER(?) OR id = ? LIMIT 1',
-        [roll, roll]
+        'SELECT roll_number, face_photo, face_enrolled_at FROM users WHERE roll_number = ? LIMIT 1',
+        [rollUpper]
       );
+      const rows = exact.length > 0
+        ? exact
+        : await tursoQuery(
+            env,
+            'SELECT roll_number, face_photo, face_enrolled_at FROM users WHERE id = ? LIMIT 1',
+            [roll]
+          );
       if (rows.length === 0) {
         return jsonResponse({ success: false, error: 'Student not found.' }, 404);
       }
@@ -1486,9 +1551,41 @@ export const onRequest: PagesFunction<Env> = async (context) => {
       return jsonResponse({ success: true, message: 'Past attendance logs cleared from Turso Cloud.' });
     }
 
+    // 13. POST /api/warden/optimize-db (Create Performance Indexes in Turso Cloud)
+    if (pathname === '/api/warden/optimize-db' && method === 'POST') {
+      const indexSqls = [
+        'CREATE INDEX IF NOT EXISTS idx_attendance_date ON attendance(date)',
+        'CREATE INDEX IF NOT EXISTS idx_attendance_roll_date ON attendance(roll_number, date)',
+        'CREATE INDEX IF NOT EXISTS idx_attendance_student_date ON attendance(student_id, date)',
+        'CREATE INDEX IF NOT EXISTS idx_outpasses_roll_status ON outpasses(roll_number, status, from_date, to_date)',
+        'CREATE INDEX IF NOT EXISTS idx_outpasses_status_dates ON outpasses(status, from_date, to_date)',
+        'CREATE INDEX IF NOT EXISTS idx_users_role ON users(role)',
+      ];
+      await tursoBatch(
+        env,
+        indexSqls.map((sql) => ({ sql }))
+      );
+      return jsonResponse({
+        success: true,
+        message: 'Created 6 database performance indexes in Turso Cloud.',
+        indexes: indexSqls.length,
+      });
+    }
+
     return jsonResponse({ success: false, error: 'Endpoint not found.' }, 404);
   } catch (err: any) {
     console.error('[EDGE API ERROR]', err);
+    if (err instanceof TursoQuotaError || err?.code === 'DB_QUOTA_BLOCKED') {
+      return jsonResponse(
+        {
+          success: false,
+          isQuotaBlocked: true,
+          code: 'DB_QUOTA_BLOCKED',
+          error: err.message,
+        },
+        503
+      );
+    }
     return jsonResponse({ success: false, error: err.message }, 500);
   }
 };
