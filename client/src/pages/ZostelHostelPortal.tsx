@@ -448,7 +448,7 @@ export const ZostelHostelPortal: React.FC = () => {
     setIsSyncingDashboard(true);
     try {
       const res = await fetch(
-        `/api/warden/dashboard?date=${wardenDate}&_t=${Date.now()}`,
+        `/api/warden/dashboard?date=${wardenDate}${showFeedback ? '&fresh=1' : ''}&_t=${Date.now()}`,
         { cache: 'no-store' }
       );
       const data = await res.json().catch(() => null);
@@ -780,11 +780,6 @@ export const ZostelHostelPortal: React.FC = () => {
   useEffect(() => {
     if (activePortal !== 'warden' || !isWardenAuthenticated) return;
     fetchWardenDashboard(false);
-    const interval = setInterval(() => {
-      if (typeof document !== 'undefined' && document.hidden) return;
-      fetchWardenDashboard(false);
-    }, 60000);
-    return () => clearInterval(interval);
   }, [wardenDate, isWardenAuthenticated, activePortal]);
 
   useEffect(() => {
@@ -4376,7 +4371,7 @@ export const ZostelHostelPortal: React.FC = () => {
                       </span>
                     </div>
                     <p className="text-xs text-slate-500 mt-0.5">
-                      Live sync across all 3 wings: Anapurna-A, Arundhathi-B, Anuradha-C (auto-refreshes every 20s)
+                      Live sync across all 3 wings: Anapurna-A, Arundhathi-B, Anuradha-C (on-demand free-tier mode — click &quot;Sync Live&quot; anytime to refresh)
                     </p>
                   </div>
                   <div className="flex flex-wrap items-center gap-2.5">

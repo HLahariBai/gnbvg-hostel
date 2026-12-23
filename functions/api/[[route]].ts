@@ -58,7 +58,10 @@ class TursoQuotaError extends Error {
 }
 
 let settingsCache: { data: Record<string, string>; fetchedAt: number } | null = null;
-const SETTINGS_CACHE_TTL_MS = 30000;
+const SETTINGS_CACHE_TTL_MS = 300000; // 5 minutes
+
+const dashboardCache = new Map<string, { payload: any; fetchedAt: number }>();
+const DASHBOARD_CACHE_TTL_MS = 60000; // 60 seconds
 
 async function tursoBatch(env: Env, queries: { sql: string; args?: any[] }[]): Promise<any[][]> {
   const { pipelineUrl, token } = getTursoEndpoint(env);
@@ -904,6 +907,7 @@ export const onRequest: PagesFunction<Env> = async (context) => {
         'UPDATE users SET face_descriptor = ?, face_photo = ?, face_enrolled = 1, face_enrolled_at = ?, face_enroll_attempts = ? WHERE UPPER(roll_number) = ? OR id = ?',
         [descriptorJson, face_photo, enrolledAt, attempts, targetRoll, targetId]
       );
+      dashboardCache.clear();
 
       return jsonResponse({
         success: true,
@@ -1042,6 +1046,7 @@ export const onRequest: PagesFunction<Env> = async (context) => {
           'UPDATE attendance SET timestamp = ?, latitude = ?, longitude = ?, face_distance = ?, gps_distance = ?, status = ?, is_geofence_breach = ? WHERE id = ?',
           [recordTime, latitude, longitude, faceDistance, gpsDistance, recordStatus, 0, existing.id]
         );
+        dashboardCache.clear();
 
         return jsonResponse({
           success: true,
@@ -1067,6 +1072,7 @@ export const onRequest: PagesFunction<Env> = async (context) => {
         'INSERT INTO attendance (id, student_id, roll_number, name, year, block, room_number, date, timestamp, latitude, longitude, face_distance, gps_distance, status, is_geofence_breach) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
         [attId, student.id, student.roll_number, student.name, student.year, student.block, student.room_number, recordDate, recordTime, latitude, longitude, faceDistance, gpsDistance, recordStatus, 0]
       );
+      dashboardCache.clear();
 
       return jsonResponse({
         success: true,
@@ -1081,9 +1087,16 @@ export const onRequest: PagesFunction<Env> = async (context) => {
       });
     }
 
-    // 7. GET /api/warden/dashboard (Central Administrative Register)
+    // 7. GET /api/warden/dashboard (Central Administrative Register with 60s Edge Cache)
     if (pathname === '/api/warden/dashboard') {
       const queryDate = url.searchParams.get('date') || todayStr;
+      const forceFresh = url.searchParams.get('fresh') === '1';
+      if (!forceFresh) {
+        const cached = dashboardCache.get(queryDate);
+        if (cached && Date.now() - cached.fetchedAt < DASHBOARD_CACHE_TTL_MS) {
+          return jsonResponse(cached.payload);
+        }
+      }
       const [allStudentsRaw, attendanceRows, approvedLeaves, allOutpasses, allTickets] = await tursoBatch(env, [
         {
           sql: "SELECT id, roll_number, name, email, year, block, room_number, face_enrolled, face_enrolled_at, face_enroll_attempts, streak, dinner_rsvp, student_phone, father_phone, CASE WHEN face_photo IS NOT NULL AND length(face_photo) > 0 THEN 1 ELSE 0 END AS has_photo, CASE WHEN face_descriptor IS NOT NULL AND length(face_descriptor) > 0 THEN 1 ELSE 0 END AS has_descriptor FROM users WHERE role = 'student'",
@@ -1171,7 +1184,7 @@ export const onRequest: PagesFunction<Env> = async (context) => {
         if (!presentRolls.has(roll) && !leaveRolls.has(roll)) absentCount++;
       }
 
-      return jsonResponse({
+      const payload = {
         success: true,
         syncedAt: formatISTDateTime(),
         allStudents,
@@ -1197,7 +1210,10 @@ export const onRequest: PagesFunction<Env> = async (context) => {
           enrolledFaceCount,
           percent: Math.round((presentStudents.length / (allStudents.length || 1)) * 100),
         },
-      });
+      };
+      if (dashboardCache.size >= 5) dashboardCache.clear();
+      dashboardCache.set(queryDate, { payload, fetchedAt: Date.now() });
+      return jsonResponse(payload);
     }
 
     // 8. POST /api/warden/attendance/resolve-alert
@@ -1209,6 +1225,7 @@ export const onRequest: PagesFunction<Env> = async (context) => {
         "UPDATE attendance SET status = ?, warden_action = ?, warden_action_at = ? WHERE id = ?",
         [newStatus, action === 'approve' ? 'Approved' : 'Marked Absent', new Date().toISOString(), attendance_id]
       );
+      dashboardCache.clear();
       return jsonResponse({ success: true, message: `Alert resolved: Marked as ${newStatus}.` });
     }
 
@@ -1221,6 +1238,7 @@ export const onRequest: PagesFunction<Env> = async (context) => {
         'UPDATE users SET face_descriptor = NULL, face_photo = NULL, face_enrolled = 0, face_enrolled_at = NULL, face_enroll_attempts = 0 WHERE UPPER(roll_number) = ? OR id = ?',
         [roll, sId]
       );
+      dashboardCache.clear();
       return jsonResponse({ success: true, message: `Biometrics reset for ${roll}. Student can now re-enroll.` });
     }
 
@@ -1258,6 +1276,7 @@ export const onRequest: PagesFunction<Env> = async (context) => {
         { sql: 'DELETE FROM outpasses WHERE student_id = ? OR roll_number = ?', args: [stId, stRoll] },
         { sql: 'DELETE FROM maintenance_tickets WHERE student_id = ? OR roll_number = ?', args: [stId, stRoll] },
       ]);
+      dashboardCache.clear();
 
       return jsonResponse({
         success: true,
@@ -1274,6 +1293,7 @@ export const onRequest: PagesFunction<Env> = async (context) => {
         'INSERT INTO outpasses (id, student_id, roll_number, student_name, year, block, room_number, type, from_date, to_date, reason, parent_phone, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
         [id, body.student_id, body.roll_number, body.name, body.year, body.block, body.room_number, body.type, body.from_date, body.to_date, body.reason, body.parent_phone, 'Approved']
       );
+      dashboardCache.clear();
       return jsonResponse({ success: true, message: 'Outpass submitted and approved!' });
     }
 
@@ -1285,6 +1305,7 @@ export const onRequest: PagesFunction<Env> = async (context) => {
         'INSERT INTO maintenance_tickets (id, student_id, roll_number, student_name, block, room_number, category, description, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
         [id, body.student_id, body.roll_number, body.name, body.block, body.room_number, body.category, body.description, 'Open']
       );
+      dashboardCache.clear();
       return jsonResponse({ success: true, message: 'Maintenance ticket raised successfully!' });
     }
 
@@ -1548,6 +1569,7 @@ export const onRequest: PagesFunction<Env> = async (context) => {
     // 12. POST /api/warden/attendance/purge-history
     if (pathname === '/api/warden/attendance/purge-history' && method === 'POST') {
       await tursoQuery(env, 'DELETE FROM attendance');
+      dashboardCache.clear();
       return jsonResponse({ success: true, message: 'Past attendance logs cleared from Turso Cloud.' });
     }
 
